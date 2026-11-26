@@ -99,12 +99,12 @@ def write_robot(path, sides, name, wrist_limit):
     for file in ("robot.xml", "assets/robot.urdf", *(f"assets/{side}.urdf" for side in sides)):
         (path / file).write_text("<robot/>")
     hands = {side: {"wrist_body": f"{side}_hand_C_MC",
-                    "wrist_translation_joints": [f"{side}_{axis}_joint" for axis in "xyz"],
-                    "wrist_rotation_joints": [f"{side}_{axis}_joint" for axis in ("roll", "pitch", "yaw")],
+                    "arm_joints": [f"{side}_{axis}_joint" for axis in (*"xyz", "roll", "pitch", "yaw")],
                     "finger_joints": []} for side in sides}
-    joints = [joint for hand in hands.values()
-              for joint in hand["wrist_translation_joints"] + hand["wrist_rotation_joints"]]
-    (path / "semantics.json").write_text(json.dumps({"hands": hands, "joint_names": joints, "body_names": []}))
+    joints = [joint for hand in hands.values() for joint in hand["arm_joints"]]
+    units = ["m", "m", "m", "rad", "rad", "rad"] * len(hands)
+    (path / "semantics.json").write_text(json.dumps({
+        "hands": hands, "joint_names": joints, "joint_units": units, "body_names": []}))
     (path / "compiled.json").write_text(json.dumps({"joints": {
         joint: {"limited": True, "range": [-wrist_limit, wrist_limit]} for joint in joints}}))
     robot_io.seal_robot(path, name, sides, mjcf="robot.xml", urdf="assets/robot.urdf",

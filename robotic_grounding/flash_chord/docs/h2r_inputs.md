@@ -26,7 +26,7 @@ task 由 [h2r_io/](../src/flash_chord/h2r/h2r_io/) 读取。该目录是 h2r_ben
 | 内容 | 来源 | 方法侧处理 |
 | --- | --- | --- |
 | 参与手 | `task.hand_sides`，机器人包只含这些手 | 准备、参考、动作、观测、接触和奖励只覆盖参与手；单手任务的策略维度相应减半。配置中的手列表保持原生顺序，加载 binding 时按参与手筛选 |
-| 机器人 | `robot.name`、`robot.hands` 与 `semantics.json` | 腕关节、手指关节和腕 body 取自 semantics；不按关节数量判断。原生 IK、手部碰撞 link 和腕解码只有 Sharpa Wave 实现，其他 `robot.name` 明确拒绝 |
+| 机器人 | `robot.name`、`robot.hands` 与 `semantics.json` | 臂关节（`arm_joints`，由 `joint_units` 区分 slide 与 hinge）、手指关节和腕 body 取自 semantics。腕转换要求臂为三个 slide 后接三个 hinge，其他结构在加载时拒绝。原生 IK、手部碰撞 link 和腕解码只有 Sharpa Wave 实现，其他 `robot.name` 明确拒绝 |
 | 交互物体 | `task.demo.objects` | 任意数量的物体；每个物体有一个自由根、任意数量的部件和铰链。每个物体对应一个原生 `ObjectAssetSpec`／`ObjectBinding`，铰链按物体及其关节的顺序占参考的 articulation 列 |
 | 物体关节 | 封存场景的轴、限位、刚度、`springref`、阻尼、摩擦 | 随 MJCF 导入并逐项核对；原生虚拟物体控制对每个铰链附加同一辅助驱动（`kp=50, kd=2, effort_limit=50`，上游关节物体默认值），其强度随 VOC 缩放，VOC=0 时为零 |
 | 静态环境 | `task.demo.environment`：桌面、额外盒状支撑、固定 mesh | 全部保留原世界位姿，合并到一个固定于 world 的 `support` body（原生场景只绑定一个支撑组件）；不进入观测、奖励或接触特征 |

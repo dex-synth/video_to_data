@@ -31,8 +31,16 @@ def load_input(path):
     robot = task.robot
     if robot.name != ROBOT:
         raise ValueError(f"FlashCHORD's Sharpa IK and hand model do not cover robot {robot.name!r}")
+    units = dict(zip(robot.semantics["joint_names"], robot.semantics["joint_units"], strict=True))
     for side in robot.hands:
-        for name in robot.semantics["hands"][side]["wrist_rotation_joints"]:
+        # The wrist conversion (wrist.py, action.py) writes a palm position to three slides and a palm
+        # orientation to three hinges, in arm order; prepare.py and robot.py index the arm on that basis.
+        arm = robot.semantics["hands"][side]["arm_joints"]
+        arm_units = [units[name] for name in arm]
+        if arm_units != ["m"] * 3 + ["rad"] * 3:
+            raise ValueError(f"FlashCHORD's wrist conversion requires an arm of three slides followed by "
+                             f"three hinges; the {side} arm {arm} has units {arm_units}")
+        for name in arm[3:]:
             joint = robot.compiled["joints"][name]
             if not joint["limited"] or joint["range"] != [-WRIST_LIMIT_RAD, WRIST_LIMIT_RAD]:
                 raise ValueError(f"The wrist decoder requires +/-{WRIST_LIMIT_RAD} rad limits on {name}")

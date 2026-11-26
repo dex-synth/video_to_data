@@ -59,7 +59,7 @@ class H2rSharpaHands:
             hand = self.semantics["hands"][side]
             if hand["wrist_body"] != frame_names(side)[0]:
                 raise ValueError("The robot's wrist body is not the palm frame of the native IK")
-            arm = hand["wrist_translation_joints"] + hand["wrist_rotation_joints"]
+            arm = hand["arm_joints"]  # three slides, then three hinges: checked by load_input
             fingers = hand["finger_joints"]
 
             def qids(names):

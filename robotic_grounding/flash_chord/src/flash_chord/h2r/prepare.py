@@ -294,8 +294,8 @@ def ik(output):
         q = None
         native, wrists, quats, frames, errors, iterations = [], [], [], [], [], []
         finger_ids = [model.joint(name).qposadr[0] for name in fingers]
-        wrist_ids = [model.joint(name).qposadr[0]
-                     for name in hand["wrist_translation_joints"] + hand["wrist_rotation_joints"]]
+        # Three slides, then three hinges: checked by load_input.
+        wrist_ids = [model.joint(name).qposadr[0] for name in hand["arm_joints"]]
         state.qpos[:] = 0
         mujoco.mj_forward(model, state)
         base = state.body(hand["wrist_body"]).xpos.copy()
