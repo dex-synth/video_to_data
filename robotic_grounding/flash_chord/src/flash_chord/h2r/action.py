@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Keep native hand-pose residuals, then decode the common serial wrist targets."""
+"""Keep native hand-pose residuals, then decode speed-bounded common serial wrist targets."""
 
 from dataclasses import dataclass
 
@@ -32,6 +32,8 @@ def decode_wrist(
     processed_dim: int,
     q_per_world: int,
     dofs_per_world: int,
+    max_step: float,
+    damping: float,
     target: wp.array(dtype=wp.float32),
 ):
     world, hand = wp.tid()
@@ -63,6 +65,32 @@ def decode_wrist(
     angles = first
     if cost2 < cost1:
         angles = second
+    step = angles - previous
+    if wp.max(wp.abs(step)) > max_step:
+        # Near gimbal lock or a range-forced branch switch the exact solution is far from the
+        # current joints. Take a bounded damped least-squares step toward the palm orientation.
+        qa = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), previous[0])
+        qab = qa * wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), previous[1])
+        current = qab * wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), previous[2])
+        error = quat * wp.quat_inverse(current)
+        if error[3] < 0.0:
+            error = -error
+        v = wp.vec3(error[0], error[1], error[2])
+        s = wp.length(v)
+        e = 2.0 * v
+        if s > 1.0e-9:
+            e = v * (2.0 * wp.atan2(s, error[3]) / s)
+        x = wp.vec3(1.0, 0.0, 0.0)
+        y = wp.quat_rotate(qa, wp.vec3(0.0, 1.0, 0.0))
+        z = wp.quat_rotate(qab, wp.vec3(0.0, 0.0, 1.0))
+        jt = wp.mat33(x[0], x[1], x[2], y[0], y[1], y[2], z[0], z[1], z[2])  # rows are the world axes
+        j = wp.transpose(jt)
+        step = jt @ (wp.inverse(j @ jt + damping * damping * wp.identity(n=3, dtype=wp.float32)) @ e)
+        largest = wp.max(wp.abs(step))
+        if largest > max_step:
+            step = step * (max_step / largest)
+        angles = previous + step
+        angles = wp.vec3(wp.clamp(angles[0], -6.2, 6.2), wp.clamp(angles[1], -6.2, 6.2), wp.clamp(angles[2], -6.2, 6.2))
     for axis in range(3):
         target[world * dofs_per_world + pos_ids[hand * 3 + axis]] = processed[p + axis] - base_pos[hand][axis]
         target[world * dofs_per_world + ori_ids[hand * 3 + axis]] = angles[axis]
@@ -80,6 +108,10 @@ class PositionController:
 
 @dataclass(frozen=True)
 class H2rActionConfig(ActionConfig):
+    # Wrist joint target speed bound; one control step moves at most max_wrist_speed / control fps.
+    max_wrist_speed: float = 10.0
+    wrist_damping: float = 0.1
+
     def build(self, scene, device=None):
         return H2rHandPoseAction.build(scene, self, device)
 
@@ -89,6 +121,8 @@ class H2rHandPoseAction(ResidualHandPoseAction):
     wrist_q_ids: wp.array | None = None
     base_pos: wp.array | None = None
     q_per_world: int = 0
+    max_wrist_step: float = 0.0
+    wrist_damping: float = 0.0
 
     @classmethod
     def build(cls, scene, config=None, device=None):
@@ -143,6 +177,8 @@ class H2rHandPoseAction(ResidualHandPoseAction):
             ),
             base_pos=wp.array(bases, dtype=wp.vec3, device=device),
             q_per_world=scene.model.joint_coord_count // scene.world_count,
+            max_wrist_step=config.max_wrist_speed / scene.robot_reference.fps,
+            wrist_damping=config.wrist_damping,
         )
 
     def process(self, action, timestep, state=None):
@@ -164,6 +200,8 @@ class H2rHandPoseAction(ResidualHandPoseAction):
                 layout.processed_dim,
                 self.q_per_world,
                 layout.num_joint_dof,
+                self.max_wrist_step,
+                self.wrist_damping,
             ],
             outputs=[self.joint_target],
         )

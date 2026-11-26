@@ -244,7 +244,7 @@ def ik(output):
     from robotic_grounding.retarget.hand_kinematics import SharpaHandKinematics
     from robotic_grounding.retarget.retarget_utils import wrist_pose_from_mano_joint0
 
-    from .wrist import wrist_coordinates
+    from .wrist import MAX_WRIST_DEVIATION_DEG, continuous_xyz_trajectory
 
     output = Path(output)
     task = load_input(output / "task")
@@ -292,8 +292,7 @@ def ik(output):
             raise ValueError(f"The native {side} IK joints differ from the robot's finger joints")
         names = frame_names(side)
         q = None
-        previous = None
-        wrists, quats, finger_values, frames, errors, iterations = [], [], [], [], [], []
+        native, wrists, quats, frames, errors, iterations = [], [], [], [], [], []
         finger_ids = [model.joint(name).qposadr[0] for name in fingers]
         wrist_ids = [model.joint(name).qposadr[0]
                      for name in hand["wrist_translation_joints"] + hand["wrist_rotation_joints"]]
@@ -319,28 +318,35 @@ def ik(output):
             except Exception as error:
                 raise RuntimeError(f"IK failed for {side}, frame {t}, time {demo.time_s[t]}") from error
             q = result["q"]
-            wrist = wrist_coordinates(q[:3], q[[6, 3, 4, 5]], base, previous)
-            previous = wrist[3:]
-            joint_q[t, wrist_ids] = wrist
-            joint_q[t, finger_ids] = q[7:]
-            state.qpos[:] = joint_q[t]
-            mujoco.mj_forward(model, state)
-            palm = state.body(hand["wrist_body"])
-            np.testing.assert_allclose(palm.xpos, q[:3], atol=2e-6, rtol=0)
-            if abs(np.dot(palm.xquat, q[[6, 3, 4, 5]])) < 1 - 1e-9:
-                raise ValueError(f"Wrist FK mismatch at {side} frame {t}")
-            wrists.append(palm.xpos.copy())
-            quats.append(palm.xquat.copy())
-            finger_values.append(q[7:].copy())
-            frames.append([np.r_[state.body(n).xpos, state.body(n).xquat].tolist() for n in names])
+            native.append(q.copy())
             errors.append(result["frame_task_errors"])
             iterations.append(result["num_optimization_iterations"])
             if t % 100 == 0:
                 print(f"IK {side}: {t + 1}/{len(joint_q)} frames", flush=True)
+        # Convert the whole palm trajectory at once: a frame-by-frame Euler choice
+        # jumps about pi near gimbal lock and at range-forced branch switches.
+        native = np.asarray(native)
+        angles, refined, conversion = continuous_xyz_trajectory(native[:, [6, 3, 4, 5]], demo.time_s)
+        joint_q[:, wrist_ids] = np.concatenate((native[:, :3] - base, angles), axis=1)
+        joint_q[:, finger_ids] = native[:, 7:]
+        # The tracked palm and frames are FK of the converted joints; refined frames lag the
+        # native palm orientation by at most the reported deviation.
+        for t in range(len(joint_q)):
+            state.qpos[:] = joint_q[t]
+            mujoco.mj_forward(model, state)
+            palm = state.body(hand["wrist_body"])
+            np.testing.assert_allclose(palm.xpos, native[t, :3], atol=2e-6, rtol=0)
+            alignment = abs(np.dot(palm.xquat, native[t, [6, 3, 4, 5]]))
+            bound = np.cos(np.deg2rad(MAX_WRIST_DEVIATION_DEG) / 2) if refined[t] else 1 - 1e-9
+            if alignment < bound:
+                raise ValueError(f"Wrist FK mismatch at {side} frame {t}")
+            wrists.append(palm.xpos.copy())
+            quats.append(palm.xquat.copy())
+            frames.append([np.r_[state.body(n).xpos, state.body(n).xquat].tolist() for n in names])
         for key, values in (
             ("wrist_position", wrists),
             ("wrist_wxyz", quats),
-            ("finger_joints", finger_values),
+            ("finger_joints", native[:, 7:]),
             ("frames", frames),
         ):
             cells[f"robot_{side}_{key}"] = np.asarray(values).tolist()
@@ -354,6 +360,7 @@ def ik(output):
             "frame_task_names": list(solver.frame_tasks),
             "frame_task_errors_m": errors,
             "iterations": iterations,
+            "wrist_conversion": conversion,
         }
     lower, upper = model.jnt_range.T
     invalid = ~np.isfinite(joint_q) | (joint_q < lower - 1e-5) | (joint_q > upper + 1e-5)

@@ -13,7 +13,7 @@ from flash_chord.embodiments.sharpa_collision import capture_sharpa_link_geometr
 
 from .inputs import frame_names, load_prepared
 from .reference import H2rReference
-from .wrist import wrist_coordinates
+from .wrist import MAX_WRIST_DEVIATION_DEG, continuous_xyz_trajectory
 
 
 def joint_ids(builder):
@@ -101,17 +101,17 @@ class H2rSharpaHands:
         with np.load(self.binding_path.parent / "robot_reference.npz", allow_pickle=False) as data:
             names = list(data["joint_names"])
             q = data["joint_q"][:, [names.index(n) for n in layout.scalar_joints.names]].astype(np.float32)
+        refined = {hand.side: np.zeros(reference.num_frames, dtype=bool) for hand in layout.hands}
         if reference.metadata.is_resampled:
             initial = q[0].copy()
             q = np.zeros((reference.num_frames, layout.num_joint_q), dtype=np.float32)
             for hand in layout.hands:
                 base = reference.wrist_pos_w(hand.side)[0] - initial[list(hand.arm_q_ids[:3])]
-                previous = initial[list(hand.arm_q_ids[3:])]
-                for t, (position, orientation) in enumerate(zip(
-                        reference.wrist_pos_w(hand.side), reference.wrist_quat_w(hand.side), strict=True)):
-                    wrist = wrist_coordinates(position, orientation, base, previous)
-                    q[t, hand.arm_q_ids] = wrist
-                    previous = wrist[3:]
+                angles, refined[hand.side], _ = continuous_xyz_trajectory(
+                    reference.wrist_quat_w(hand.side), reference.sample_times_s,
+                    previous=initial[list(hand.arm_q_ids[3:])])
+                q[:, hand.arm_q_ids[:3]] = reference.wrist_pos_w(hand.side) - base
+                q[:, hand.arm_q_ids[3:]] = angles
                 columns = [reference.finger_joint_names(hand.side).index(n) for n in hand.finger_joint_names]
                 q[:, hand.finger_q_ids] = reference.finger_joint_pos(hand.side)[:, columns]
         if q.shape != (reference.num_frames, layout.num_joint_q):
@@ -121,7 +121,11 @@ class H2rSharpaHands:
             bound = binding.hand(hand.side)
             np.testing.assert_allclose(bound.wrist_pos_w, reference.wrist_pos_w(hand.side), atol=2e-6, rtol=0)
             alignment = np.abs(np.sum(bound.wrist_quat_w * reference.wrist_quat_w(hand.side), axis=-1))
-            np.testing.assert_allclose(alignment, 1.0, atol=2e-6, rtol=0)
+            exact_wrist = ~refined[hand.side]
+            np.testing.assert_allclose(alignment[exact_wrist], 1.0, atol=2e-6, rtol=0)
+            # Refined frames trade a bounded palm orientation lag for wrist continuity.
+            if np.any(alignment < np.cos(np.deg2rad(MAX_WRIST_DEVIATION_DEG) / 2) - 2e-6):
+                raise ValueError(f"Bound {hand.side} wrist deviates beyond {MAX_WRIST_DEVIATION_DEG} deg")
             if reference.frame_names(hand.side) != frame_names(hand.side):
                 raise ValueError("Common robot frame order changed")
             frames = reference.frame_pos_w(hand.side)
@@ -129,7 +133,7 @@ class H2rSharpaHands:
             # samples, use FK of interpolated wrist/fingers, as native Sharpa
             # binding does; linearly interpolated link positions are not FK.
             source_frames = reference.sample_times_s * reference.metadata.source_fps
-            exact = np.isclose(source_frames, np.round(source_frames), atol=1e-9, rtol=0)
+            exact = np.isclose(source_frames, np.round(source_frames), atol=1e-9, rtol=0) & exact_wrist
             np.testing.assert_allclose(bound.dp_pos_w[exact], frames[exact, 1:6], atol=2e-6, rtol=0)
             np.testing.assert_allclose(bound.fingertip_pos_w[exact], frames[exact, 6:], atol=2e-6, rtol=0)
         return binding
