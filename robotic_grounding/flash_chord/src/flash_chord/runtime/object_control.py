@@ -65,6 +65,7 @@ def _object_control(
     object_body_ids: wp.array[wp.int32],
     target_pos: wp.array[wp.vec3],
     target_quat: wp.array[wp.quat],  # xyzw
+    articulation_q_ids: wp.array[wp.int32],
     articulation_dof_ids: wp.array[wp.int32],
     articulation_target_pos: wp.array[wp.float32],
     k_lin: float,
@@ -80,6 +81,7 @@ def _object_control(
     articulation_count: int,
     articulations_per_world: int,
     bodies_per_world: int,
+    num_joint_q: int,
     num_joint_dof: int,
     gravity: float,
     mass_normalized_gains: bool,
@@ -137,7 +139,8 @@ def _object_control(
         world = i // articulations_per_world
         articulation = i - world * articulations_per_world
         dof_id = world * num_joint_dof + articulation_dof_ids[articulation]
-        joint_target_q[dof_id] = articulation_target_pos[i]
+        q_id = world * num_joint_q + articulation_q_ids[articulation]
+        joint_target_q[q_id] = articulation_target_pos[i]
         joint_target_qd[dof_id] = 0.0
 
 
@@ -168,6 +171,7 @@ def apply_object_control(model, state, control, command, scale, params=None):
             command.voc_object_body_ids,
             command.voc_target_pos_w,
             command.voc_target_quat_w,
+            command.articulation_q_ids,
             command.articulation_dof_ids,
             command.articulation_target_pos,
             p.k_lin,
@@ -183,6 +187,7 @@ def apply_object_control(model, state, control, command, scale, params=None):
             articulation_count,
             command.layout.num_articulations,
             command.bodies_per_world,
+            command.num_joint_q,
             command.num_joint_dof,
             p.gravity,
             p.mass_normalized_gains,

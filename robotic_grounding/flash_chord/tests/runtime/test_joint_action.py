@@ -435,8 +435,9 @@ def test_immediate_control_writes_position_targets_without_effort_control():
         action.apply_control(object(), control)
         applied = control.joint_target_q.numpy().copy()
 
-    np.testing.assert_allclose(prepared, target)
-    np.testing.assert_allclose(applied, target)
+    expected = np.r_[target[[1, 5, 3, 4, 0, 2]], 0.0, 0.0]
+    np.testing.assert_allclose(prepared, expected)
+    np.testing.assert_allclose(applied, expected)
     np.testing.assert_allclose(control.joint_f.numpy(), force)
 
 
@@ -448,8 +449,10 @@ def test_fixed_arm_delay_advances_per_physics_substep_and_leaves_other_targets_i
 
     target_a = np.array([10, 11, 12, 13, 14, 15, 100, 200], dtype=np.float32)
     target_b = np.array([20, 21, 22, 23, 24, 25, 101, 201], dtype=np.float32)
+    arm_q_ids = (4, 0, 3, 1)
     arm_dofs = (0, 1, 4, 5)
-    immediate_dofs = (2, 3, 6, 7)
+    finger_q_ids = (5, 2)
+    finger_dofs = (2, 3)
 
     with wp.ScopedDevice("cuda:0"):
         action = ResidualJointPositionActionConfig(
@@ -468,7 +471,7 @@ def test_fixed_arm_delay_advances_per_physics_substep_and_leaves_other_targets_i
         action.prepare_control(control)
         np.testing.assert_allclose(control.joint_target_q.numpy(), 0.0)
         action.apply_control(None, control)
-        np.testing.assert_allclose(control.joint_target_q.numpy(), target_a)
+        np.testing.assert_allclose(control.joint_target_q.numpy(), np.r_[target_a[[1, 5, 3, 4, 0, 2]], 0, 0])
 
         action.process(wp.zeros(6, dtype=wp.float32), wp.array([1], dtype=wp.int32))
         immediate_processed = action.processed_target.numpy().copy()
@@ -480,12 +483,12 @@ def test_fixed_arm_delay_advances_per_physics_substep_and_leaves_other_targets_i
         outputs = np.stack(outputs)
 
     np.testing.assert_allclose(immediate_processed, target_b[[4, 1, 3, 0, 5, 2]])
-    np.testing.assert_allclose(outputs[:4, arm_dofs], np.broadcast_to(target_a[list(arm_dofs)], (4, 4)))
+    np.testing.assert_allclose(outputs[:4, arm_q_ids], np.broadcast_to(target_a[list(arm_dofs)], (4, 4)))
     np.testing.assert_allclose(
-        outputs[:, immediate_dofs],
-        np.broadcast_to(target_b[list(immediate_dofs)], (5, 4)),
+        outputs[:, finger_q_ids],
+        np.broadcast_to(target_b[list(finger_dofs)], (5, 2)),
     )
-    np.testing.assert_allclose(outputs[4], target_b)
+    np.testing.assert_allclose(outputs[4], np.r_[target_b[[1, 5, 3, 4, 0, 2]], 0, 0])
     np.testing.assert_allclose(control.joint_f.numpy(), 7.0)
 
 

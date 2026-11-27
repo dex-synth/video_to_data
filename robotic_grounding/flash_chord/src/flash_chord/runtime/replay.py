@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import newton
 import numpy as np
 import warp as wp
 
@@ -70,7 +71,8 @@ class ReplayRunner:
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
-        self.contacts = build_force_contacts(self.model, self.solver, self.sim, self.device)
+        self.pipeline = None if self.sim.use_mujoco_contacts else newton.CollisionPipeline(self.model)
+        self.contacts = build_force_contacts(self.solver, self.device, self.pipeline)
 
         self.num_joint_dof = self.model.joint_dof_count // self.world_count
         if not isinstance(c.action, ActionSpec):
@@ -128,7 +130,7 @@ class ReplayRunner:
             self.object_joint_drive.apply(self.voc_scale)
         for _ in range(self.sim.substeps):
             if not self.sim.use_mujoco_contacts:
-                self.model.collide(self.state_0, self.contacts)
+                self.pipeline.collide(self.state_0, self.contacts)
             self.state_0.clear_forces()
             self.action.apply_control(self.state_0, self.control)
             apply_object_control(

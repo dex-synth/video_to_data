@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from flash_chord.h2r.controller import METHOD, controller_information, initial_robot
+from flash_chord.h2r.controller import METHOD, deployment_start
 from h2r_io.method_rollout import CONDITIONS, load_method_rollout
 from flash_chord.h2r.inputs import load_prepared, sha256
 from flash_chord.h2r.method_rollout import export
@@ -27,9 +27,10 @@ def test_method_rollout_is_every_physics_step_of_the_checkpoint_from_the_evaluat
     # The export checks itself that the physics-step states pass through the native control-step record.
     manifest, episodes = load_method_rollout(export(checkpoint, binding.parent, tmp_path / "rollout", worlds=2), task)
 
+    proposed, identity_info = deployment_start(checkpoint, binding.parent)
     # The same identity and deployed artifact as the evaluation client reports in `start`.
     assert manifest["binding"] == {"demo_id": task.demo.demo_id, "robot_id": task.robot.robot_id, "method": METHOD,
-                                   "controller": controller_information(checkpoint)}
+                                   "controller": identity_info}
     assert manifest["binding"]["controller"]["sha256"] == identity == sha256(checkpoint)  # only read
     assert manifest["conditions"] == CONDITIONS
     sim = checkpoint_config(read_checkpoint_metadata(checkpoint))["env"]["sim"]
@@ -37,7 +38,7 @@ def test_method_rollout_is_every_physics_step_of_the_checkpoint_from_the_evaluat
     assert manifest["simulator"]["physics_dt_s"] == physics_dt
     assert manifest["simulator"]["control_dt_s"] == 1 / sim["fps"] and not manifest["simulator"]["deterministic"]
 
-    proposed, start = initial_robot(binding.parent), task.initial_object_state
+    start = task.initial_object_state
     control_steps = int(np.ceil(task.duration_s * sim["fps"] - 1e-10))
     assert len(episodes) == 2
     for states, entry in zip(episodes, manifest["episodes"], strict=True):

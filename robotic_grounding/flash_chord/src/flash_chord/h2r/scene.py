@@ -90,11 +90,17 @@ def bind_object(builder, reference, obj, asset, object_shapes):
     )
 
 
-def finalize_scene(builder, reference, layout, robot_reference, robot_shapes,
-                   object_shapes, support, objects, settings, world_count, collision):
-    collision_layout = capture_collision_layout(builder, layout, robot_shapes, object_shapes, support.shapes)
-    # The common scene's contact override applies to robot pads as well as objects and environment.
-    contact = settings["contact"]
+def apply_task_contact(builder, task, robot_shapes):
+    # The robot and demo MJCFs carry their own geom friction. Older sealed tasks
+    # also record a friction override applied when the robot was attached to the scene.
+    robot_friction = task.compiled.get("robot_contact_overrides", {}).get("friction")
+    if robot_friction is not None:
+        for shape in robot_shapes.ids():
+            if builder.shape_flags[shape] & newton.ShapeFlags.COLLIDE_SHAPES:
+                builder.shape_material_mu[shape] = robot_friction[0]
+                builder.shape_material_mu_torsional[shape] = robot_friction[1]
+                builder.shape_material_mu_rolling[shape] = robot_friction[2]
+    contact = task.demo.settings["contact"]
     timeconst, ratio = contact["solref"]
     if timeconst <= 0 or ratio <= 0:
         raise ValueError("H2R currently supports positive MuJoCo contact timeconst/dampratio")
@@ -102,20 +108,20 @@ def finalize_scene(builder, reference, layout, robot_reference, robot_shapes,
         # Newton's defaults need not match the authored common contact envelope.
         builder.shape_margin[shape] = contact["margin_m"]
         builder.shape_gap[shape] = contact["gap_m"]
-        for field, value in (
-            ("mu", contact["friction"][0]),
-            ("mu_torsional", contact["friction"][1]),
-            ("mu_rolling", contact["friction"][2]),
-            ("ke", 1 / (timeconst * ratio) ** 2),
-            ("kd", 2 / timeconst),
-        ):
-            getattr(builder, "shape_material_" + field)[shape] = value
+        builder.shape_material_ke[shape] = 1 / (timeconst * ratio) ** 2
+        builder.shape_material_kd[shape] = 2 / timeconst
         builder.custom_attributes["mujoco:condim"].values[shape] = contact["condim"]
         builder.custom_attributes["mujoco:solref"].values[shape] = tuple(contact["solref"])
         builder.custom_attributes["mujoco:solref_mode"].values[shape] = 1  # Raw MuJoCo parameters in Newton 1.5.
         builder.custom_attributes["mujoco:geom_solimp"].values[shape] = tuple(contact["solimp"])
         builder.custom_attributes["mujoco:geom_priority"].values[shape] = 0
         builder.custom_attributes["mujoco:geom_solmix"].values[shape] = 1.0
+
+
+def finalize_scene(builder, reference, layout, robot_reference, robot_shapes,
+                   object_shapes, support, objects, settings, world_count, collision):
+    collision_layout = capture_collision_layout(builder, layout, robot_shapes, object_shapes, support.shapes)
+    apply_task_contact(builder, reference.task, robot_shapes)
     builder.request_contact_attributes("force")
     batch = CommonModelBuilder(gravity=settings["gravity_m_s2"][2])
     batch.replicate(builder, world_count)

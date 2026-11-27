@@ -15,7 +15,9 @@ task 由 [h2r_io/](../src/flash_chord/h2r/h2r_io/) 读取。该目录是 h2r_ben
 | `scripts/evaluate_policy.py`、`scripts/view_policy.py` | 原生环境诊断与可视化 |
 | `scripts/debug/view_robot.py`、`view_scene.py` | `--binding` 指定封存包，显示任务机器人／完整场景 |
 | `scripts/debug/replay.py` | H2R 参考回放，默认零残差、VOC=0；Viser 支持运动学参考预览 |
-| `python -m flash_chord.h2r.evaluation` | 通过 socket（`h2r-evaluation-v2`）接收 bench 状态、提交机器人位置目标 |
+| `python -m flash_chord.h2r.select_initial_hand` | 从最终 checkpoint 筛选具名首帧手型，写入同目录部署文件 |
+| `python -m flash_chord.h2r.evaluation` | 提交已选机器人初态，通过 socket（`h2r-evaluation-v2`）接收 bench 状态并提交控制目标 |
+| `python -m flash_chord.h2r.method_rollout` | 从相同部署初态生成方法内物理轨迹，供 bench 导入计分 |
 
 正式共同 rollout 与指标由 bench 执行。准备产物、训练输出和检查记录放在代码目录外；不要删除 checkpoint 仍引用的 prepared 目录或修改其中的封存文件。
 
@@ -133,11 +135,13 @@ IK_PY=/opt/h2r/v2d-preprocess/bin/python
 
 ## 训练初始化与部署初始化
 
-共同评估从参考第 0 帧开始：物体取首帧状态，机器人取方法提出的初态，全部速度为零，没有 warm-up。本方法提出的初态是 **第 0 帧 IK 的完整机器人姿态（含完整参考手指）**。部分场景中物体在首帧悬空，只靠手支撑。
+在训练完成并选定 checkpoint 后，运行 `python -m flash_chord.h2r.select_initial_hand --checkpoint "$CHECKPOINT" --prepared "$PREPARED"`。方法在第 0 帧固定腕部、物体、零速度和原始目标轨迹，执行确定性、无辅助的完整 rollout。默认在训练的手指缩放区间均匀取 256 个候选，按穿透可行性、原生成功和相对于原生阈值的最大跟踪误差选出 8 个，各复验 8 次。可行候选按复验成功率、复验平均误差和缩放系数排序。全部候选超出穿透限值时优先选择最小穿透。默认穿透限值 0.02 m，可用 `--max-penetration-m` 指定公开的任务初始化限值。每个候选的误差取各有效阈值通道在记录时域的最大归一化误差，非有限值按最差处理。
 
-方法不对该初态做穿透修正，也不读取评估的穿透阈值。若第 0 帧 IK 姿态与场景的穿透超过评估阈值，bench 以 `initial_collision` 在物理推进前结束该 episode。例如 TACO `seq_20230930_121` 的首帧 IK 中左手拇指远节与桌面穿透 20.6 mm，在默认 20 mm 阈值下两个 seed 都以 `initial_collision` 结束。
+`<checkpoint_stem>.initial_hand.json` 与权重放在同目录，记录具名初态、所用 checkpoint、准备包和任务身份、最终候选及其复验结果。状态 `verified` 表示可行且复验至少成功一次，`best_effort` 表示可行但复验零成功，`least_penetration` 表示搜索范围内穿透最小的候选仍超限。两个 H2R 入口默认加载这个部署文件，共享同一份首帧机器人初态。缺失或错配会报错。原始 IK 对照可显式指定 `--initial-hand reference`；`--initial-hand auto` 保留旧版按文件是否存在选择的行为。
 
-训练保留原生 reset，因此与评估初态不同：`ReferenceReset` 在随机参考帧打开部分手指，并保持参考至 `voc_decay_steps` 结束；策略、物理仿真和奖励仍正常运行。默认 `voc_decay_steps=20`、`voc_decay_mode=step`，准备期使用 VOC=1，即使课程的全局 VOC 已降为零。`reset_to_first_frame_probability` 只改变参考帧采样，不恢复完整参考手指姿态。评估使用的“第 0 帧、完整参考手指、零速度、无等待、无辅助”位于训练初态分布的边缘。这一差异按 benchmark 的决定保留，不为评估修改原生训练配方。
+评估入口直接提交所选初态，bench 负责首帧可行性检查。若第 0 帧 IK 姿态与场景的穿透超过评估阈值，bench 以 `initial_collision` 在物理推进前结束该 episode。例如 TACO `seq_20230930_121` 的首帧 IK 中左手拇指远节与桌面穿透 20.6 mm，在默认 20 mm 阈值下两个 seed 都以 `initial_collision` 结束。
+
+训练保留原生 reset，因此与评估初态不同：`ReferenceReset` 在随机参考帧打开部分手指，并保持参考至 `voc_decay_steps` 结束；策略、物理仿真和奖励仍正常运行。默认 `voc_decay_steps=20`、`voc_decay_mode=step`，准备期使用 VOC=1，即使课程的全局 VOC 已降为零。`reset_to_first_frame_probability` 只改变参考帧采样，不恢复完整参考手指姿态。原始 IK 评估使用的“第 0 帧、完整参考手指、零速度、无等待、无辅助”位于训练初态分布的边缘。这一差异按 benchmark 的决定保留，不为评估修改原生训练配方。
 
 H2R 配方启用 `reset.skip_first_frame_settling=true`：先按原生规则采样参考帧和手指，若最终选中第 0 帧，则跳过整个准备期，从第一步使用当前课程 VOC 并推进参考；其他帧仍保留原生准备过程。自然抽到第 0 帧、首帧概率覆盖和 `always_reset_to_first_frame` 都遵循同一规则。此开关不改变随机数采样、手指姿态、首帧概率、奖励或训练预算。准备期仍配置为 20 个控制步，在默认 20 Hz 下为 1 秒。课程 VOC 尚未归零时，首帧仍有课程规定的辅助，不能将跳过准备期解释为所有阶段均无辅助。
 
@@ -255,7 +259,7 @@ bench 在独立评估之外，还报告方法在自己仿真里的表现（条�
 | 项目 | 做法 |
 | --- | --- |
 | 部署产物 | `binding.method` 与 `binding.controller` 由评估客户端的同一函数生成（`controller.py` 的 `METHOD`、`controller_information`），checkpoint hash 相同；动作取 actor 均值，XLA 设置与客户端相同 |
-| 初态 | 显式 reset 到第 0 帧（`env.reset(frame_id=0)`）：完整参考手指，不随机打开，物体取参考首帧，全部速度为零，没有准备期。导出时核对速度为零、机器人姿态等于客户端在 `start` 中提出的 `robot_reference.npz` 第 0 帧（仿真为单精度） |
+| 初态 | 显式 reset 到第 0 帧（`env.reset(frame_id=0)`）：机器人使用与客户端相同的具名初态，物体取参考首帧，全部速度为零，没有准备期。导出时核对首帧机器人姿态与客户端提出的姿态一致（仿真为单精度） |
 | 辅助与扰动 | VOC 比例与力／力矩上限均为 0（物体关节的辅助驱动随之失效），不自动 reset；训练环境没有外扰和随机化，带动作 delay 的 checkpoint 被拒绝。导出结束时再次核对实际施加的 VOC 比例为 0 |
 | 提前结束 | 跟踪失败不结束 world，事后按阈值判定。训练环境自己的无效状态终止（状态非有限、越界或超速，关节超出限位裕度）保留：该 world 的参考时钟自此停住，轨迹在该控制步结束并记录 `ended_at_s` |
 | 记录 | 环境的 solver 被包一层 `RecordingSolver`，在 `solver.step` 之后把 `joint_q` 拷入设备缓冲；拷贝与训练时一样捕获进同一个 CUDA graph，环境的步进代码不变。首个状态是 reset 后的初态；每个控制步处的状态须与原生记录器读回的物体位姿一致，否则导出报错 |

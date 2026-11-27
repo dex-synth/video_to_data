@@ -1,5 +1,7 @@
 """FlashCHORD control over externally supplied physical state; no physics solver."""
 
+import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import os
@@ -58,6 +60,45 @@ def initial_robot(prepared):
         return dict(zip(data["joint_names"].tolist(), data["joint_q"][0].tolist()))
 
 
+def deployment_start(checkpoint, prepared, initial_hand="selected"):
+    """Resolve the checkpoint's saved frame-zero hand and identify it in both evaluation modes."""
+    checkpoint, prepared = Path(checkpoint).resolve(), Path(prepared)
+    pose = initial_robot(prepared)
+    info = controller_information(checkpoint)
+    sidecar = checkpoint.with_suffix(".initial_hand.json")
+    if initial_hand == "reference" or (initial_hand == "auto" and not sidecar.exists()):
+        return pose, info
+    if initial_hand not in ("selected", "auto"):
+        raise ValueError(f"Unknown initial hand mode: {initial_hand}")
+    if not sidecar.is_file():
+        raise FileNotFoundError(f"Missing {sidecar}. Run flash_chord.h2r.select_initial_hand "
+                                "or use --initial-hand reference for the original IK.")
+    payload = sidecar.read_bytes()
+    saved = json.loads(payload)
+    binding = prepared / BINDING
+    if (saved.get("format") not in ("flashchord-initial-hand-v1", "flashchord-initial-hand-v2")
+            or saved.get("checkpoint_sha256") != info["sha256"]
+            or saved.get("binding_sha256") != sha256(binding)
+            or saved.get("task_id") != json.loads(binding.read_bytes())["task_id"]):
+        raise ValueError(f"Saved initial hand does not match checkpoint and preparation: {sidecar}")
+    statuses = (("verified", "best_effort", "least_penetration") if saved["format"] == "flashchord-initial-hand-v2"
+                else ("verified", "screen_success_only"))
+    if saved.get("status") not in statuses:
+        raise ValueError(f"No verified initial hand in {sidecar}. Use --initial-hand reference for the IK start.")
+    if saved["status"] == "screen_success_only" and saved.get("n_screen_success", 0) <= 0:
+        raise ValueError(f"Saved initial hand lacks a successful screening rollout: {sidecar}")
+    proposed = saved["initial_robot"]
+    if (not isinstance(proposed, dict) or proposed.keys() != pose.keys()
+            or any(type(q) not in (int, float) or not np.isfinite(q) for q in proposed.values())):
+        raise ValueError(f"Invalid saved initial joint positions in {sidecar}")
+    semantics = json.loads((prepared / "task/robot/semantics.json").read_bytes())
+    fingers = {name for hand in semantics["hands"].values() for name in hand["finger_joints"]}
+    if any(abs(proposed[name] - pose[name]) > 1e-6 for name in pose.keys() - fingers):
+        raise ValueError(f"Saved initial hand changes the wrist pose in {sidecar}")
+    pose.update({name: proposed[name] for name in fingers})
+    return pose, {**info, "initial_hand_sha256": hashlib.sha256(payload).hexdigest()}
+
+
 def finite_array(value, shape, name):
     value = np.asarray(value, dtype=np.float32)
     if value.shape != shape or not np.isfinite(value).all():
@@ -68,7 +109,7 @@ def finite_array(value, shape, name):
 class Controller:
     """Reuse native observations, contact aggregation, actor and pose actions."""
 
-    def __init__(self, checkpoint, prepared, hello, *, device="cuda:0"):
+    def __init__(self, checkpoint, prepared, hello, *, device="cuda:0", initial_hand="selected"):
         self.device = wp.get_device(device)
         if not self.device.is_cuda:
             raise ValueError("H2R deployment preserves native CUDA observation/action arithmetic")
@@ -156,14 +197,14 @@ class Controller:
             previous = self.shape_by_body.setdefault(name, shape)
             if roles[shape] != roles[previous]:
                 raise ValueError(f"Body-level contacts cannot represent different shape roles: {name}")
-        self.initial = initial_robot(binding_path.parent)
+        self.initial, self.controller_info = deployment_start(self.checkpoint, binding_path.parent, initial_hand)
         self.last_tick = {identity: -self.control_ticks for identity in self.ids}
         self.finished = set()
 
     def start(self):
         """Every episode starts at the reference's first frame; the period is the trained control period."""
         return client.start_request(
-            self.hello, method=METHOD, controller=controller_information(self.checkpoint),
+            self.hello, method=METHOD, controller=self.controller_info,
             control_dt_s=self.control_dt,
             initial_robot={identity: self.initial for identity in self.ids},
             bodies=list(self.observed_bodies.values()), contacts=True)

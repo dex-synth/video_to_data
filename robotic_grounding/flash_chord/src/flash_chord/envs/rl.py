@@ -443,8 +443,16 @@ class RLEnv(BaseEnv):
         frame_id: int | None = None,
         reset_frame: wp.array | None = None,
         reset_mask: wp.array | None = None,
+        *,
+        finger_scale: wp.array | None = None,
     ) -> wp.array:
-        """Reset selected worlds and return their current shared observation buffer."""
+        """Reset worlds; an explicit frame may use caller-supplied per-world finger scales."""
+        if finger_scale is not None:
+            if frame_id is None and reset_frame is None:
+                raise ValueError("A finger scale requires an explicit reset frame")
+            if (finger_scale.shape != (self.world_count,) or finger_scale.dtype != wp.float32
+                    or finger_scale.device != self.device):
+                raise ValueError("Expected one float32 finger scale per world on the environment device")
         selected = self.reset_table.all_reset_mask if reset_mask is None else reset_mask
         if frame_id is None and reset_frame is None:
             self.reset_policy.sample(selected, self.voc_scale)
@@ -456,7 +464,7 @@ class RLEnv(BaseEnv):
             frame_id=frame_id,
             reset_frame=reset_frame,
             reset_mask=selected,
-            finger_scale=self.reset_policy.finger_scale,
+            finger_scale=self.reset_policy.finger_scale if finger_scale is None else finger_scale,
         )
         wp.launch(
             reset_rl_state,

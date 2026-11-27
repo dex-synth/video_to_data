@@ -132,7 +132,7 @@ def _apply_joint_position_integral(
     state_id = world * joint_dof_ids.shape[0] + joint
     q_id = world * coords_per_world + joint_q_ids[joint]
     dof_id = world * dofs_per_world + joint_dof_ids[joint]
-    error = joint_target_q[dof_id] - joint_q[q_id]
+    error = joint_target_q[q_id] - joint_q[q_id]
 
     nominal_effort = wp.clamp(
         kp[joint] * error - kd[joint] * joint_qd[dof_id],

@@ -21,6 +21,7 @@ def _command(
     object_body_ids=None,
     target_pos=(),
     target_quat=(),
+    articulation_q_ids=(),
     articulation_dof_ids=(),
     articulation_target_pos=(),
 ):
@@ -45,6 +46,7 @@ def _command(
         voc_object_body_ids=wp.array(object_body_ids, dtype=wp.int32),
         voc_target_pos_w=wp.array(target_pos, dtype=wp.vec3),
         voc_target_quat_w=wp.array(target_quat, dtype=wp.quat),
+        articulation_q_ids=wp.array(articulation_q_ids, dtype=wp.int32),
         articulation_dof_ids=wp.array(articulation_dof_ids, dtype=wp.int32),
         articulation_target_pos=wp.array(articulation_target_pos, dtype=wp.float32),
     )
@@ -101,7 +103,8 @@ def test_voc_holds_object_at_target_against_gravity():
             use_mujoco_contacts=False,
         )
         s0, s1 = model.state(), model.state()
-        control, contacts = model.control(), model.contacts()
+        pipeline = newton.CollisionPipeline(model)
+        control, contacts = model.control(), pipeline.contacts()
         target_pos = wp.array([wp.vec3(0.0, 0.0, target_z)], dtype=wp.vec3)
         target_quat = wp.array([wp.quat(0.0, 0.0, 0.0, 1.0)], dtype=wp.quat)
         command = _command(
@@ -117,7 +120,7 @@ def test_voc_holds_object_at_target_against_gravity():
 
         dt = 1.0 / 100.0 / 5.0
         for _ in range(150):
-            model.collide(s0, contacts)
+            pipeline.collide(s0, contacts)
             for _ in range(5):
                 s0.clear_forces()
                 apply_object_control(model, s0, control, command, scale=scale)
@@ -290,7 +293,7 @@ def test_articulation_voc_writes_targets_and_updates_a_captured_graph():
     from flash_chord.runtime.object_control import apply_object_control
 
     world_count = 4
-    num_joint_dof = 3
+    num_joint_q, num_joint_dof = 4, 3
     targets = np.asarray((1.0, -1.0, 1.0, 1.0, 2.0, 2.0, 0.0, 0.0), dtype=np.float32)
 
     with wp.ScopedDevice("cuda:0"):
@@ -305,21 +308,22 @@ def test_articulation_voc_writes_targets_and_updates_a_captured_graph():
             body_f=wp.zeros(0, dtype=wp.spatial_vector),
         )
         control = SimpleNamespace(
-            joint_target_q=wp.full(world_count * num_joint_dof, value=7.0, dtype=wp.float32),
+            joint_target_q=wp.full(world_count * num_joint_q, value=7.0, dtype=wp.float32),
             joint_target_qd=wp.full(world_count * num_joint_dof, value=-7.0, dtype=wp.float32),
         )
         command = _command(
             world_count=world_count,
-            num_joint_q=0,
+            num_joint_q=num_joint_q,
             num_joint_dof=num_joint_dof,
             bodies_per_world=0,
+            articulation_q_ids=(2, 3),
             articulation_dof_ids=(1, 2),
             articulation_target_pos=targets,
         )
         scale = wp.array([0.0, 0.25, 1.0, 1.0], dtype=wp.float32)
 
         apply_object_control(model, state, control, command, scale=scale)
-        target_pos = control.joint_target_q.numpy().reshape(world_count, num_joint_dof)
+        target_pos = control.joint_target_q.numpy().reshape(world_count, num_joint_q)
         target_vel = control.joint_target_qd.numpy().reshape(world_count, num_joint_dof)
 
         with wp.ScopedCapture("cuda:0") as capture:
@@ -327,14 +331,14 @@ def test_articulation_voc_writes_targets_and_updates_a_captured_graph():
         updated_targets = targets + 0.5
         command.articulation_target_pos.assign(updated_targets)
         wp.capture_launch(capture.graph)
-        captured_pos = control.joint_target_q.numpy().reshape(world_count, num_joint_dof)
+        captured_pos = control.joint_target_q.numpy().reshape(world_count, num_joint_q)
         captured_vel = control.joint_target_qd.numpy().reshape(world_count, num_joint_dof)
 
-    np.testing.assert_array_equal(target_pos[:, 0], 7.0)
-    np.testing.assert_array_equal(target_pos[:, 1:], targets.reshape(world_count, 2))
+    np.testing.assert_array_equal(target_pos[:, :2], 7.0)
+    np.testing.assert_array_equal(target_pos[:, 2:], targets.reshape(world_count, 2))
     np.testing.assert_array_equal(target_vel[:, 0], -7.0)
     np.testing.assert_array_equal(target_vel[:, 1:], 0.0)
-    np.testing.assert_array_equal(captured_pos[:, 0], 7.0)
-    np.testing.assert_array_equal(captured_pos[:, 1:], updated_targets.reshape(world_count, 2))
+    np.testing.assert_array_equal(captured_pos[:, :2], 7.0)
+    np.testing.assert_array_equal(captured_pos[:, 2:], updated_targets.reshape(world_count, 2))
     np.testing.assert_array_equal(captured_vel[:, 0], -7.0)
     np.testing.assert_array_equal(captured_vel[:, 1:], 0.0)

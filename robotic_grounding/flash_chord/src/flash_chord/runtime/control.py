@@ -56,11 +56,59 @@ def control_wrist_orientation(
     joint_f[db + 2] = wp.clamp(kp * rot_err[2], -tau_max, tau_max)
 
 
+@wp.kernel
+def _write_scalar_targets(
+    targets: wp.array[float],
+    dof_ids: wp.array[int],
+    q_ids: wp.array[int],
+    dofs_per_world: int,
+    coords_per_world: int,
+    positions: wp.array[float],
+):
+    world, joint = wp.tid()
+    positions[world * coords_per_world + q_ids[joint]] = targets[world * dofs_per_world + dof_ids[joint]]
+
+
+@dataclass
+class ScalarPositionTargets:
+    """Map the policy's scalar DOF targets to Newton's joint-coordinate layout."""
+
+    dof_ids: wp.array
+    q_ids: wp.array
+    dofs_per_world: int
+    coords_per_world: int
+    world_count: int
+
+    @classmethod
+    def from_layout(cls, layout, model, world_count, device=None):
+        dofs, coords = [], []
+        for hand in layout.hands:
+            dofs.extend(hand.wrist_pos_dof_ids + hand.joint_dof_ids)
+            coords.extend(hand.wrist_pos_q_ids + hand.joint_q_ids)
+        return cls(
+            dof_ids=wp.array(dofs, dtype=int, device=device),
+            q_ids=wp.array(coords, dtype=int, device=device),
+            dofs_per_world=model.joint_dof_count // world_count,
+            coords_per_world=model.joint_coord_count // world_count,
+            world_count=world_count,
+        )
+
+    def write_position_targets(self, control, targets):
+        wp.launch(
+            _write_scalar_targets,
+            dim=(self.world_count, len(self.q_ids)),
+            inputs=[targets, self.dof_ids, self.q_ids, self.dofs_per_world, self.coords_per_world],
+            outputs=[control.joint_target_q],
+            device=targets.device,
+        )
+
+
 @dataclass
 class WristController:
     """Per-wrist ball-effort controller arrays, built from the embodiment layout."""
 
     num_wrists: int
+    positions: ScalarPositionTargets
     qcoord_off: wp.array  # int32 [num_wrists] ball quat coord / world
     dof_off: wp.array  # int32 [num_wrists] ball rotvec dof start / world
     kp: wp.array  # float32 [num_wrists]
@@ -76,6 +124,7 @@ class WristController:
         n = len(layout.hands)
         return cls(
             num_wrists=n,
+            positions=ScalarPositionTargets.from_layout(layout, model, world_count, device),
             qcoord_off=wp.array(qcoord, dtype=wp.int32, device=device),
             dof_off=wp.array(dof, dtype=wp.int32, device=device),
             kp=wp.array([kp] * n, dtype=wp.float32, device=device),
@@ -89,7 +138,7 @@ class WristController:
         """Route ``targets`` into the solver's position-target buffer (prismatic + finger; the ball
         rotvec slot is ignored by the solver since the ball is effort-controlled). Call once per
         control frame. ``targets`` is the per-world DOF target vector (world_count * num_joint_dof)."""
-        wp.copy(control.joint_target_q, targets)
+        self.positions.write_position_targets(control, targets)
 
     def apply_wrist_effort(self, state, control, targets: wp.array) -> None:
         """Launch the ball-joint effort PD toward each wrist's target rotvec (read from ``targets``

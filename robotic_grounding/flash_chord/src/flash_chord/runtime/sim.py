@@ -91,9 +91,9 @@ def build_solver(model, cfg: SimConfig):
     return solver
 
 
-def build_force_contacts(model, solver, cfg: SimConfig, device=None):
+def build_force_contacts(solver, device=None, pipeline=None):
     """Allocate the force-capable contact buffer required by one solver configuration."""
-    if cfg.use_mujoco_contacts:
+    if pipeline is None:
         contacts = newton.Contacts(
             rigid_contact_max=solver.get_max_contact_count(),
             soft_contact_max=0,
@@ -101,7 +101,7 @@ def build_force_contacts(model, solver, cfg: SimConfig, device=None):
             requested_attributes={"force"},
         )
     else:
-        contacts = model.contacts()
+        contacts = pipeline.contacts()
     if contacts.force is None:
         raise ValueError("scene contacts do not include the extended force attribute")
     return contacts

@@ -183,9 +183,8 @@ class SharpaHands:
                     builder.joint_velocity_limit[dof] = spec.velocity_limit
                 if spec.friction is not None:
                     builder.joint_friction[dof] = spec.friction
-                # Newton 1.5 stores builder targets at coordinate offsets even
-                # in legacy mode; ball slots still hold three axis targets.
-                builder.joint_target_q[q_start + k] = spec.default_pos
+                if not is_ball:  # ball orientation is effort-controlled
+                    builder.joint_target_q[q_start + k] = spec.default_pos
             if not is_ball:  # seed initial joint_q for single-coord joints
                 for k in range(n):
                     builder.joint_q[q_start + k] = spec.default_pos

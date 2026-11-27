@@ -38,7 +38,7 @@ from flash_chord.training.flash_sac.config import TrainingConfig
 from flash_chord.training.flash_sac.evaluation import load_policy_for_inference
 
 from .configuration import require_h2r_input
-from .controller import METHOD, controller_information, initial_robot  # also fixes the deployment's XLA flags
+from .controller import METHOD, deployment_start  # also fixes the deployment's XLA flags
 from .inputs import BINDING
 from .reference import load_h2r
 from .robot import H2rSharpaHands
@@ -168,7 +168,7 @@ def native_outcome(rollout, criteria, world, frames):
     return score_reference_tracking(single, criteria)
 
 
-def export(checkpoint, prepared, output, worlds=WORLDS):
+def export(checkpoint, prepared, output, worlds=WORLDS, *, initial_hand="selected"):
     """Write the method rollout of one checkpoint: every world is one trajectory.
 
     A world the environment itself terminated ends there (`ended_at_s`); its later states followed a
@@ -178,7 +178,14 @@ def export(checkpoint, prepared, output, worlds=WORLDS):
         ValueError: The checkpoint was not trained on this preparation or cannot be deployed as it is.
         RuntimeError: The rollout did not start from the proposed robot pose; see also `run`.
     """
+    proposed, controller_info = deployment_start(checkpoint, prepared, initial_hand)
     env, reference, training, criteria = build_environment(checkpoint, prepared, worlds)
+    if "initial_hand_sha256" in controller_info:
+        # The reset table is separate from the actor's reference and command buffers.
+        table = env.reset_table.ref_joint_q.numpy()
+        layout = env.scene.layout.scalar_joints
+        table[0, list(layout.q_ids)] = [proposed[name] for name in layout.names]
+        env.reset_table.ref_joint_q.assign(table)
     actor, policy, key, _ = load_policy_for_inference(
         str(checkpoint), training, jnp.zeros((worlds, env.observation_dim), dtype=jnp.float32),
         env.action.action_dim, deterministic=True)
@@ -192,7 +199,6 @@ def export(checkpoint, prepared, output, worlds=WORLDS):
                     key=lambda joint: joint.reference_id)  # the reference columns follow the task's joints
     if len(joints) != len(names["object_joints"]):
         raise ValueError("The scene's object joints differ from the task")
-    proposed = initial_robot(reference.binding_path.parent)  # double precision; the simulator holds float32
     if not np.allclose(joint_q[0][:, robot], [proposed[name] for name in names["joint_names"]], rtol=0, atol=1e-6):
         raise RuntimeError("The rollout did not start from the robot pose proposed to the evaluation")
     episodes = []
@@ -232,7 +238,7 @@ def export(checkpoint, prepared, output, worlds=WORLDS):
         output,
         task,
         method=METHOD,
-        controller=controller_information(checkpoint),  # as reported to the evaluation (controller.py)
+        controller=controller_info,  # as reported to the evaluation (controller.py)
         training_seed=training.seed,
         simulator={
             "name": "newton",
@@ -257,8 +263,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("checkpoint", "prepared", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--initial-hand", choices=("selected", "auto", "reference"), default="selected",
+                        help="Use the selected hand (default), the original IK, or legacy auto detection")
     args = parser.parse_args()
-    print(export(args.checkpoint, args.prepared, args.output))
+    print(export(args.checkpoint, args.prepared, args.output, initial_hand=args.initial_hand))
 
 
 if __name__ == "__main__":

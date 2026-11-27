@@ -45,18 +45,18 @@ def test_fixed_support_and_active_solver_guards(physics):
     env, common, task = physics
     solver, gpu = env.solver, env.solver.mjw_model
     assert solver.mj_model.nv == common.nv
-    np.testing.assert_allclose(gpu.stat.meaninertia.numpy(), common.stat.meaninertia, rtol=2e-4)
+    np.testing.assert_allclose(solver.mj_model.stat.meaninertia, common.stat.meaninertia, rtol=2e-4)
     assert not gpu.opt.disableflags & int(mujoco.mjtDisableBit.mjDSBL_MULTICCD)
     validate_solver(solver, task)
 
     # Check the active GPU state, not just the CPU inspection model.
-    original = gpu.stat.meaninertia.numpy()
+    original = gpu.dof_armature.numpy()
     try:
-        gpu.stat.meaninertia.fill_(1e9)
-        with pytest.raises(ValueError, match="GPU meaninertia"):
+        gpu.dof_armature.fill_(1e9)
+        with pytest.raises(ValueError, match="GPU armature"):
             validate_solver(solver, task)
     finally:
-        gpu.stat.meaninertia.assign(original)
+        gpu.dof_armature.assign(original)
     original_flags = gpu.opt.disableflags
     try:
         gpu.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_MULTICCD)

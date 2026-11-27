@@ -28,15 +28,18 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0", help="CUDA device for native observations, actions and actor")
     parser.add_argument("--timeout-s", type=float, default=120)
+    parser.add_argument("--initial-hand", choices=("selected", "auto", "reference"), default="selected",
+                        help="Use the selected hand (default), the original IK, or legacy auto detection")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
         stream.settimeout(args.timeout_s)
         stream.connect(args.socket)
         hello = expect(stream, "hello")
-        controller = Controller(args.checkpoint, args.prepared, hello, device=args.device)
+        controller = Controller(args.checkpoint, args.prepared, hello, device=args.device, initial_hand=args.initial_hand)
         start = controller.start()
         write_json(args.output / "controller.json", {
+            "initial_robot": start["initial_robot"],
             "binding": start["binding"], "prepared": str(args.prepared.resolve()), "task_id": hello["task_id"],
             "control_dt_s": controller.control_dt, "control_ticks": controller.control_ticks,
             "deterministic": True, "device": args.device, "policy_batch_size": 1,

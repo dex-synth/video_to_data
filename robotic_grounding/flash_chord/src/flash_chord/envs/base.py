@@ -136,7 +136,7 @@ class BaseEnv:
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
-        self.contacts = build_force_contacts(self.model, self.solver, self.config.sim, self.device)
+        self.contacts = build_force_contacts(self.solver, self.device)
 
         if action is None:
             if not isinstance(self.config.action, ActionSpec):

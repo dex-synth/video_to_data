@@ -48,7 +48,7 @@ def test_default_is_the_complete_h2r_recipe():
     assert training.updates_per_collection == 8
     assert training.network.actor_hidden_dim == 256
     assert training.network.critic_hidden_dim == 512
-    assert training.replay.capacity == 4_194_304
+    assert training.replay.capacity == 2_097_152
     assert config.embodiment._target_ == "flash_chord.h2r.robot.H2rSharpaHands"
     assert config.env.action._target_ == "flash_chord.h2r.action.H2rActionConfig"
     assert config.task.motion_speed == 1

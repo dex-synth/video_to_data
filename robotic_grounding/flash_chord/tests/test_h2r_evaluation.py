@@ -165,6 +165,10 @@ def test_deployment_physics_clock_is_independent_of_training(controller, physics
                                      "control_dt_s": controller.control_dt}
     assert start["binding"]["method"] == "flashchord" and start["task_id"] == controller.binding["task_id"]
     checkpoint = Path(os.environ["FLASHCHORD_H2R_CHECKPOINT"])
-    assert start["binding"]["controller"] == {"name": "flash_chord.h2r.evaluation", "checkpoint": str(checkpoint),
-                                              "sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest()}
+    expected = {"name": "flash_chord.h2r.evaluation", "checkpoint": str(checkpoint),
+                "sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest()}
+    sidecar = checkpoint.with_suffix(".initial_hand.json")
+    if sidecar.exists():
+        expected["initial_hand_sha256"] = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+    assert start["binding"]["controller"] == expected
     assert deployed.saved_config["env"]["sim"] == controller.saved_config["env"]["sim"]

@@ -160,7 +160,7 @@ def _torque_pulse(*, passive: bool):
     model, solver = _build(target_mode=target_mode)
     state_0, state_1 = model.state(), model.state()
     control = model.control()
-    contacts = model.contacts()
+    contacts = None  # this solver computes contacts internally
     control.joint_target_q.assign([0.8])
     control.joint_target_qd.zero_()
     if not passive:
@@ -203,7 +203,7 @@ def test_full_scaled_implicit_drive_is_bounded_at_100_hz():
         model, solver = _build(target_mode=newton.JointTargetMode.POSITION_VELOCITY)
         state_0, state_1 = model.state(), model.state()
         control = model.control()
-        contacts = model.contacts()
+        contacts = None  # this solver computes contacts internally
         control.joint_target_q.assign([0.5])
         control.joint_target_qd.zero_()
         drive = ScaledJointTargetDrive.build(solver, (0,), world_count=1)

@@ -7,6 +7,7 @@ import numpy as np
 import warp as wp
 
 from flash_chord.runtime.actions.hand_pose import ActionBuffers, ActionConfig, ResidualHandPoseAction
+from flash_chord.runtime.control import ScalarPositionTargets
 from flash_chord.runtime.delay import TargetDelayBuffer
 
 
@@ -68,11 +69,8 @@ def decode_wrist(
         target[world * dofs_per_world + ori_ids[hand * 3 + axis]] = angles[axis]
 
 
-class PositionController:
+class PositionController(ScalarPositionTargets):
     """Position targets only: the solver provides the common servo at each substep."""
-
-    def write_position_targets(self, control, targets):
-        wp.copy(control.joint_target_q, targets)
 
     def apply_wrist_effort(self, state, control, targets):
         pass
@@ -136,7 +134,7 @@ class H2rHandPoseAction(ResidualHandPoseAction):
             np.testing.assert_allclose(transform.q, [0, 0, 0, 1], atol=1e-6)
         return cls(
             buffers=buffers,
-            wrist=PositionController(),
+            wrist=PositionController.from_layout(scene.layout, scene.model, scene.world_count, device),
             delay=delay,
             wrist_q_ids=wp.array(
                 [i for s in sides for i in scene.layout.hand(s).arm_q_ids], dtype=wp.int32, device=device

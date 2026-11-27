@@ -47,10 +47,10 @@ def test_resting_box_contact_force_equals_weight():
         )
         s0, s1 = model.state(), model.state()
         control = model.control()
-        contacts = model.contacts()
+        from flash_chord.runtime.sim import build_force_contacts
+        contacts = build_force_contacts(solver, model.device)
         dt = 1.0 / 100.0 / 5.0
         for _ in range(200):
-            model.collide(s0, contacts)
             for _ in range(5):
                 s0.clear_forces()
                 solver.step(s0, s1, control, contacts, dt)

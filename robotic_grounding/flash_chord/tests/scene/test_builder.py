@@ -43,7 +43,7 @@ def test_scene_assembles_and_replicates(h2r_binding):
     # The task's robot plus, per object, a free root and its hinge joints.
     hinges = sum(len(obj.articulations) for obj in s1.objects)
     assert s1.model.joint_dof_count == s1.layout.num_joint_dof + 6 * len(s1.objects) + hinges
-    assert s1.model.contacts().force is not None
+    assert "force" in s1.model.get_requested_contact_attributes()
     np.testing.assert_array_equal(s1.object_scales, 1.0)
     np.testing.assert_array_equal(s1.object_root_position_offsets_w, 0.0)
 
@@ -55,15 +55,14 @@ def test_scene_assembles_and_replicates(h2r_binding):
 
 
 def test_common_scene_rejects_extra_object_damping_and_keeps_common_friction(h2r_binding):
-    import newton
+    from flash_chord.runtime.sim import SimConfig, build_solver
 
     with pytest.raises(ValueError, match="extra object damping"):
         _scene(h2r_binding, 1, object_free_joint_damping=0.01)
     scene = _scene(h2r_binding, 1, contact_friction=0.5)
-    active = (scene.model.shape_flags.numpy() & int(newton.ShapeFlags.COLLIDE_SHAPES)) != 0
-    np.testing.assert_allclose(
-        scene.model.shape_material_mu.numpy()[active], scene.model.h2r_task.demo.settings["contact"]["friction"][0],
-    )
+    # Solver construction checks all three friction coefficients of each collider
+    # against the assembled task and checks the active GPU model against the CPU model.
+    build_solver(scene.model, SimConfig(fps=30, substeps=4))
 
 
 def test_common_scene_rejects_object_scale_randomization(h2r_binding):

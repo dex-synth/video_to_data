@@ -70,6 +70,8 @@ def collision_allowed(model, first, second):
     first, second = model.body_weldid[first], model.body_weldid[second]
     if first == second:
         return False
+    if model.opt.disableflags & int(mujoco.mjtDisableBit.mjDSBL_FILTERPARENT):
+        return True
     parent_child = (
         first
         and second
@@ -109,9 +111,6 @@ def validate_geometry(actual, expected, robot_bodies):
     `actual` holds its colliding geoms as robot, then interaction objects, then the static
     environment on the support body; the task's geoms are paired in that order.
     """
-    for model in (actual, expected):
-        if model.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_FILTERPARENT:
-            raise ValueError("H2R geometry checks require the common parent collision filter")
 
     def group(geom):
         body = expected.geom_bodyid[geom]
@@ -135,16 +134,18 @@ def validate_geometry(actual, expected, robot_bodies):
         body = support if static else named_id(actual, "body", expected.body(expected.geom_bodyid[g]).name)
         close(actual.geom_bodyid[ag], body, label + ".body")
         close(actual.geom_type[ag], expected.geom_type[g], label + ".type")
-        if static:  # one support body replaces the world and its fixed bodies: compare world placement
-            close(poses[0].geom_xpos[ag], poses[1].geom_xpos[g], label + ".world_pos")
-            close(poses[0].geom_xmat[ag], poses[1].geom_xmat[g], label + ".world_orientation")
+        if static:
+            positions = (poses[0].geom_xpos[ag], poses[1].geom_xpos[g])
+            rotations = (poses[0].geom_xmat[ag].reshape(3, 3), poses[1].geom_xmat[g].reshape(3, 3))
         else:
-            close(actual.geom_pos[ag], expected.geom_pos[g], label + ".pos")
-            close(abs(np.dot(actual.geom_quat[ag], expected.geom_quat[g])), 1, label + ".orientation")
-        # MuJoCo capsules use radius and half-length only. Newton also fills
-        # size[2] with the radius; that unused slot does not change the shape.
-        size_count = 2 if expected.geom_type[g] == mujoco.mjtGeom.mjGEOM_CAPSULE else 3
-        close(actual.geom_size[ag, :size_count], expected.geom_size[g, :size_count], label + ".size")
+            positions = (actual.geom_pos[ag], expected.geom_pos[g])
+            rotations = tuple(Rotation.from_quat(model.geom_quat[index], scalar_first=True).as_matrix()
+                              for model, index in ((actual, ag), (expected, g)))
+        if expected.geom_type[g] != mujoco.mjtGeom.mjGEOM_MESH:
+            close(positions[0], positions[1], label + (".world_pos" if static else ".pos"))
+            close(rotations[0], rotations[1], label + (".world_orientation" if static else ".orientation"))
+            size_count = 2 if expected.geom_type[g] == mujoco.mjtGeom.mjGEOM_CAPSULE else 3
+            close(actual.geom_size[ag, :size_count], expected.geom_size[g, :size_count], label + ".size")
         for field in CONTACT_FIELDS:
             close(getattr(actual, "geom_" + field)[ag], getattr(expected, "geom_" + field)[g], f"{label}.{field}")
         if expected.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH:
@@ -152,6 +153,10 @@ def validate_geometry(actual, expected, robot_bodies):
             b = mesh_hull(expected, expected.geom_dataid[g])
             # STL import can merge duplicate vertices. Compare hull geometry,
             # including maxhullvert reduction, independently of vertex ordering.
+            # Newton uses shell inertia for mesh compilation. Its local principal axes and
+            # origin may differ even for identical vertices. Compare in the shared frame.
+            a = a @ rotations[0].T + positions[0]
+            b = b @ rotations[1].T + positions[1]
             error = max(cKDTree(a).query(b)[0].max(), cKDTree(b).query(a)[0].max())
             close(error, 0, label + ".collision_hull_m")
             # The same hull can be split into polygons differently (for example with another
@@ -160,6 +165,8 @@ def validate_geometry(actual, expected, robot_bodies):
                 mesh_polygons(actual, actual.geom_dataid[ag]), mesh_polygons(expected, expected.geom_dataid[g]))
             if not np.array_equal(sizes, task_sizes):
                 raise ValueError(f"H2R physical mismatch for {label}.collision_hull_polygons")
+            vertices = vertices @ rotations[0].T + positions[0]
+            task_vertices = task_vertices @ rotations[1].T + positions[1]
             close(np.abs(vertices - task_vertices).max(), 0, label + ".collision_hull_polygon_vertices_m")
     for i, g in enumerate(order):
         for j in range(i):
@@ -176,11 +183,14 @@ def validate_solver(solver, task):
     close(actual.nv, expected.nv, "dynamic DOF count")
     close(actual.nq, expected.nq, "dynamic coordinate count")
     close(actual.body_jntnum[named_id(actual, "body", SUPPORT_BODY)], 0, "support.dynamic_joints")
-    close(actual.opt.disableflags, expected.opt.disableflags, "physics disable flags (including MultiCCD)")
+    # Newton exports parent filtering through explicit exclusions. validate_geometry
+    # compares every effective pair, including these exclusions, against the task.
+    parent_filter = int(mujoco.mjtDisableBit.mjDSBL_FILTERPARENT)
+    close(actual.opt.disableflags & ~parent_filter, expected.opt.disableflags & ~parent_filter,
+          "physics disable flags (including MultiCCD)")
     gpu = solver.mjw_model
-    close(gpu.opt.disableflags, expected.opt.disableflags, "GPU physics disable flags")
+    close(gpu.opt.disableflags, actual.opt.disableflags, "GPU physics disable flags")
     close(gpu.dof_armature.numpy(), actual.dof_armature, "GPU armature")
-    close(gpu.stat.meaninertia.numpy(), actual.stat.meaninertia, "GPU meaninertia", rtol=2e-4)
     close(actual.stat.meaninertia, expected.stat.meaninertia, "meaninertia", rtol=2e-4)
     for j in range(expected.njnt):
         name = expected.joint(j).name

@@ -13,6 +13,7 @@ import warp as wp
 
 from flash_chord.embodiments.base import ScalarJointSelection
 from flash_chord.embodiments.binding import DeviceRobotReference
+from flash_chord.runtime.control import ScalarPositionTargets
 from flash_chord.runtime.delay import TargetDelayBuffer, TargetDelayConfig
 from flash_chord.runtime.residual import build_residual_mapping, filter_residual, map_residual_input
 
@@ -200,6 +201,7 @@ class ResidualJointPositionAction:
     """Fused reference-relative policy action for implicit scalar position drives."""
 
     selection: ScalarJointSelection
+    positions: ScalarPositionTargets
     reference: DeviceRobotReference
     world_count: int
     world_num_joint_dof: int
@@ -322,6 +324,7 @@ class ResidualJointPositionAction:
         action_dim = len(selection.q_ids)
         return cls(
             selection=selection,
+            positions=ScalarPositionTargets.from_layout(scene.layout, scene.model, scene.world_count, device),
             reference=reference,
             world_count=scene.world_count,
             world_num_joint_dof=world_num_joint_dof,
@@ -416,11 +419,11 @@ class ResidualJointPositionAction:
 
     def prepare_control(self, control) -> None:
         if self.delay is None:
-            wp.copy(control.joint_target_q, self.joint_target)
+            self.positions.write_position_targets(control, self.joint_target)
 
     def apply_control(self, state, control) -> None:
         if self.delay is not None:
-            wp.copy(control.joint_target_q, self.delay.advance(self.joint_target))
+            self.positions.write_position_targets(control, self.delay.advance(self.joint_target))
 
     def reset(self, reset_mask: wp.array) -> None:
         wp.launch(

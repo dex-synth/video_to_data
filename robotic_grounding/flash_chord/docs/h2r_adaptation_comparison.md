@@ -51,8 +51,8 @@ IK 的 `mano_to_robot_scale` 缩放相对腕部的人手目标，不缩放共同
 | 碰撞配置 | `ground=true`；`robot_support_collision=false` | `ground=false`；`robot_support_collision=true`；保留共同有效碰撞配对 |
 | solver 与接触参数 | `newton / implicitfast / pyramidal`；`impratio=20`；`iterations=100`；`ls_iterations=50`；材料取原生资产／场景设置 | solver、积分器、锥模型、迭代数、容差、重力，以及摩擦、`solref/solimp`、`margin/gap` 均读取共同包；运行时覆盖通用 YAML 默认值 |
 | solver 容量 | `njmax=512`，`nconmax=256` | `njmax=1024`；`nconmax` 一致 |
-| backend 兼容与校验 | 使用原生导入和 solver 默认行为 | 显式启用 MultiCCD；保留共同小惯量和 scalar joint 总限力；实际 CPU／GPU 模型与 task 装配后的 `scene.xml` 逐项比较；target API 改用 Newton 1.5 的 `joint_target_q/qd` |
-| 依赖版本 | MuJoCo／MuJoCo-Warp `3.8.1`；Newton `1.2.0`；Warp `1.14.0` | 分别为 `3.11.0`、`1.5.0`、`1.16.0`；移除 SONIC 所用 `onnxruntime-gpu` |
+| backend 兼容与校验 | 使用原生导入和 solver 默认行为 | 显式启用 MultiCCD；保留共同小惯量和 scalar joint 总限力；实际 CPU／GPU 模型与 task 装配后的 `scene.xml` 逐项比较；位置目标按 `joint_q` 坐标索引写入，速度和力矩按 DOF 索引写入。按实际碰撞配对和同一坐标系下的凸包及其面核对导入的几何 |
+| 依赖版本 | MuJoCo／MuJoCo-Warp `3.8.1`；Newton `1.2.0`；Warp `1.14.0` | 分别为 `4.0.1`、`3b2b201`、`1.17.0`；移除 SONIC 所用 `onnxruntime-gpu` |
 
 `compiled.json` 是 bench 共同机器人包中的编译参数记录。例如，资产用阻尼比 `dampratio` 配置执行器时，FlashCHORD 读取模型编译后解析出的实际阻尼系数 `kv`，显式写入训练侧模型，避免不同导入器对阻尼比的处理产生差异。质量、惯量、驱动参数和限力均沿用共同机器人，并检查导入后的模型是否与共同资产一致。
 
@@ -70,7 +70,8 @@ IK 的 `mano_to_robot_scale` 缩放相对腕部的人手目标，不缩放共同
 | 策略标准差 | `initial_normalized_std=0.1`；`log_std_min=-10`；`log_std_max=-1.8971199848858813` | 一致 |
 | 学习率与 Adam | 初始／峰值 `3e-4`，末值 `1.5e-4`；actor 倍率 `1.0`、residual mean 倍率 `0.1`；Adam `β=(0.9,0.999), ε=1e-8` | 一致 |
 | discount／target／BC | `discount=0.99`；`target_tau=0.01`；BC 系数 `0` | 一致 |
-| Replay | 容量 `4194304`；最小量 `409600`；batch `2048`；`n_step=3`；均匀采样；换阶段不清空；观测存储 `float32` | 一致 |
+| Replay 容量（transition 数） | `4194304` | `2097152`（上游的 1/2） |
+| Replay 采样与存储 | 最小量 `409600`；batch `2048`；`n_step=3`；均匀采样；换阶段不清空；观测存储 `float32` | 一致 |
 | 探索 | `target_sigma=0.1`；初始温度 `0.01`；`zeta_exponent=2`；最长噪声重复 `16` 步；warmup 使用 policy | 一致 |
 | 归一化与计算精度 | BatchNorm update rate `0.01`、ε `1e-5`；RMSNorm ε `1e-6`；启用 reward normalization，return bound `5`；混合精度 `float16` | 一致 |
 | 观测项 | 腕位姿／速度、手指位置／速度、物体位姿、参考命令、动作历史、接触位置／方向；`observation=policy` | 一致 |
@@ -80,6 +81,8 @@ IK 的 `mano_to_robot_scale` 缩放相对腕部的人手目标，不缩放共同
 | VOC 课程 | `tracking_250m_mixed_reset`；阶段阈值不变；scale 依次为 `1, .75, .5, .25, .1, .05, .025, .01, 0, 0, 0`；最后约 50M 步首帧 reset 概率提高到 `0.5` | 一致 |
 | 常规训练终止 | 腕位置误差 `0.15 m`、物体位置 `0.10 m`、物体姿态 `0.50 rad` 或参考结束 | 一致 |
 | seed／checkpoint 间隔 | `reset.seed=42`，训练 seed 跟随；每 `10000384` 环境步保存 | 一致 |
+
+H2R 将 replay 容量减半以适配单卡显存。2026-11-22 在 RTX 5090 上用 HOT3D 双手示例 `P0001_a9d6c83d_seg017` 和 4096 个 world 测试时，上游容量在首个环境步创建 Warp CUDA graph 时耗尽显存。半容量配置完成 442,368 个环境步，critic 更新 56 次，actor 更新 28 次，显存采样峰值为 28,105 MiB。
 
 奖励中的 `friction_coefficient=0.1` 是 wrench 计算参数，不是共同场景的物理摩擦。训练总步数一致，也不表示相同任务难度或相同训练结果。
 
