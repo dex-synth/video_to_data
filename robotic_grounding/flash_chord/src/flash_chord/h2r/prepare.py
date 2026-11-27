@@ -14,26 +14,13 @@ from h2r_io import export_task
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .inputs import DIGITS, TIMING, frame_names, load_input, read_json, seal_prepared, sha256, write_json
+from .ik import ik, ik_settings
+from .inputs import TIMING, load_input, read_json, seal_prepared, sha256, write_json
 
-# The method's own preparation settings; the sealed binding records them.
+# The method's own feature settings; the sealed binding records them with the IK recipe (ik.py).
 METHOD = {
     "contact_threshold_m": 0.01,
     "requested_surface_samples_per_part": 4096,
-    "ik_max_iter": 100,
-    "ik_frequency": 200.0,
-    "ik_convergence_threshold": 1e-6,
-}
-# Upstream Sharpa retargeting entries (robotic_grounding/scripts/retarget/<dataset>_to_sharpa.py): the default
-# `--mano_to_robot_scale` and the dataset's MANO link-to-site wrist offset used for the first IK seed.
-IK_SETTINGS = {
-    "arctic": {"mano_to_robot_scale": 1.0, "wrist_offset_xyzw": [-0.5, 0.5, 0.5, 0.5]},  # arctic_to_sharpa.py
-    "oakink2": {"mano_to_robot_scale": 1.2, "wrist_offset_xyzw": None},  # oakink2_to_sharpa.py
-    "hot3d": {"mano_to_robot_scale": 1.2, "wrist_offset_xyzw": None},  # hot3d_to_sharpa.py
-    "taco": {"mano_to_robot_scale": 1.2, "wrist_offset_xyzw": None},  # taco_to_sharpa.py
-    # No upstream entry. The value the upstream Sharpa entries share: seven of the nine (H2O, TACO, GRAB, HOT3D,
-    # OakInk2, EgoRecon, DexYCB) scale by 1.2, and only ARCTIC seeds the wrist with an offset.
-    "dexterhand": {"mano_to_robot_scale": 1.2, "wrist_offset_xyzw": None},
 }
 # Bench's MANO16 + five tips -> the native wrist/finger-chain order.
 NATIVE_JOINT_ORDER = [0, 13, 14, 15, 16, 1, 2, 3, 17, 4, 5, 6, 18, 10, 11, 12, 19, 7, 8, 9, 20]
@@ -59,57 +46,6 @@ def timed_stage(output, stage, *, creates_output=False):
                       "started_at": started_at, "wall_s": time.perf_counter() - begin}
             with (output / TIMING).open("a") as stream:
                 stream.write(json.dumps(record, allow_nan=False) + "\n")
-
-
-def ik_settings(dataset):
-    """The upstream Sharpa retargeting recipe of one dataset; there is no default recipe."""
-    if dataset not in IK_SETTINGS:
-        raise ValueError(f"No Sharpa IK recipe for dataset {dataset!r}; known: {sorted(IK_SETTINGS)}")
-    return IK_SETTINGS[dataset]
-
-
-def check_ik_model(solver, model, state, side, fingers, wrist_ids, base):
-    """Compare derived Pinocchio FK to common MuJoCo FK at nonzero poses."""
-    import mujoco
-
-    from .wrist import wrist_coordinates
-
-    rng = np.random.default_rng(17)
-    finger_ids = [model.joint(name).qposadr[0] for name in fingers]
-    ranges = np.array([model.joint(name).range for name in fingers])
-    np.testing.assert_allclose(solver.robot.model.lowerPositionLimit[7:], ranges[:, 0], atol=1e-8)
-    np.testing.assert_allclose(solver.robot.model.upperPositionLimit[7:], ranges[:, 1], atol=1e-8)
-    original_q = solver.configuration.q.copy()
-    max_error = 0.0
-    for _ in range(5):
-        q = solver.robot.q0.copy()
-        q[:3] = rng.uniform(-0.3, 0.3, 3)
-        q[3:7] = Rotation.from_euler("XYZ", rng.uniform(-2, 2, 3)).as_quat()
-        q[7:] = rng.uniform(ranges[:, 0], ranges[:, 1])
-        solver.configuration.update(q)
-        state.qpos[:] = 0
-        state.qpos[wrist_ids] = wrist_coordinates(q[:3], q[[6, 3, 4, 5]], base)
-        state.qpos[finger_ids] = q[7:]
-        mujoco.mj_forward(model, state)
-        for name in frame_names(side)[:6]:
-            pose = solver.configuration.get_transform_frame_to_world(name)
-            common = state.body(name)
-            error = np.max(np.abs(pose.translation - common.xpos))
-            max_error = max(max_error, float(error))
-            np.testing.assert_allclose(pose.translation, common.xpos, atol=2e-6, rtol=0)
-            np.testing.assert_allclose(pose.rotation, common.xmat.reshape(3, 3), atol=2e-6, rtol=0)
-        for digit in DIGITS:
-            pose = solver.configuration.get_transform_frame_to_world(f"{side}_{digit}_tip_site")
-            np.testing.assert_allclose(
-                pose.translation, state.body(f"{side}_{digit}_fingertip").xpos, atol=2e-6, rtol=0
-            )
-            # Native task-site orientation is a half turn around distal Z.
-            expected = state.body(f"{side}_{digit}_DP").xmat.reshape(3, 3) @ np.diag([-1, -1, 1])
-            np.testing.assert_allclose(pose.rotation, expected, atol=2e-6, rtol=0)
-    # The native solver reuses Pinocchio's cached transforms on its first
-    # iteration. A geometry check must not change that initialization.
-    solver.configuration.update(original_q)
-    return max_error
 
 
 def native_mano(mano_root, assets, device):
@@ -235,140 +171,6 @@ def features(output, mano_root, device):
     write_json(output / "checks" / "mano.json", checks)
 
 
-def ik(output):
-    """Native Sharpa IK of every participating hand, written as the native reference table."""
-    import mujoco
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-    import trimesh
-    from robotic_grounding.retarget.hand_kinematics import SharpaHandKinematics
-    from robotic_grounding.retarget.retarget_utils import wrist_pose_from_mano_joint0
-
-    from .wrist import wrist_coordinates
-
-    output = Path(output)
-    task = load_input(output / "task")
-    demo, semantics = task.demo, task.robot.semantics
-    settings = ik_settings(task.dataset)
-    with np.load(output / "features.npz", allow_pickle=False) as data:
-        features = dict(data)
-    model = mujoco.MjModel.from_xml_path(str(output / "assets" / "robot.xml"))
-    state = mujoco.MjData(model)
-    parts = list(demo.part_order)
-    joints = [joint for obj in demo.objects.values() for joint in obj.joints]
-    cells = {
-        "fps": demo.reference_hz,
-        "sequence_id": f"{task.dataset}/{task.profile}",
-        "robot_name": task.robot.name,
-        "source_dataset": task.dataset,
-        "object_name": "+".join(demo.objects),
-        "object_body_names": parts,
-        "object_body_position": demo.arrays["part_pos_m"].tolist(),
-        "object_body_wxyz": demo.arrays["part_quat_wxyz"].tolist(),
-        # One column per object joint, in the order of the scene's interaction objects.
-        "object_articulation": np.stack([joint.position_rad for joint in joints], axis=1).tolist() if joints else [],
-        "object_urdf_paths": [],
-        "object_mesh_paths": [str(Path("task/demo") / demo.scene["resources"][p]["visual"]) for p in parts],
-    }
-    cells["object_mesh_radius"] = [
-        float(np.max(np.linalg.norm(trimesh.load(output / p, force="mesh").vertices, axis=-1)))
-        for p in cells["object_mesh_paths"]
-    ]
-    joint_q = np.zeros((len(demo.time_s), len(semantics["joint_names"])))
-    report = {}
-    for side in task.hand_sides:
-        solver = SharpaHandKinematics(
-            side=side,
-            robot_asset_path=str(output / "assets" / f"ik_{side}.xml"),
-            source_model="mano",
-            use_relative_frames=False,
-            max_iter=METHOD["ik_max_iter"],
-            frequency=METHOD["ik_frequency"],
-            frame_tasks_converged_threshold=METHOD["ik_convergence_threshold"],
-        )
-        fingers = list(solver.robot_finger_joint_names.values())
-        hand = semantics["hands"][side]
-        if set(fingers) != set(hand["finger_joints"]):
-            raise ValueError(f"The native {side} IK joints differ from the robot's finger joints")
-        names = frame_names(side)
-        q = None
-        previous = None
-        wrists, quats, finger_values, frames, errors, iterations = [], [], [], [], [], []
-        finger_ids = [model.joint(name).qposadr[0] for name in fingers]
-        wrist_ids = [model.joint(name).qposadr[0]
-                     for name in hand["wrist_translation_joints"] + hand["wrist_rotation_joints"]]
-        state.qpos[:] = 0
-        mujoco.mj_forward(model, state)
-        base = state.body(hand["wrist_body"]).xpos.copy()
-        fk_error = check_ik_model(solver, model, state, side, fingers, wrist_ids, base)
-        for t in range(len(joint_q)):
-            if q is None:
-                pos, quat = wrist_pose_from_mano_joint0(
-                    features[f"{side}_joints"][t, 0],
-                    features[f"{side}_joints_wxyz"][t, 0],
-                    link_to_site_quat_xyzw=settings["wrist_offset_xyzw"],
-                )
-                q = solver.robot.q0.copy()
-                q[:3] = pos
-                q[3:7] = quat
-            try:
-                result = solver.compute(
-                    features[f"{side}_joints"][t], features[f"{side}_joints_wxyz"][t],
-                    source_to_robot_scale=settings["mano_to_robot_scale"], qpos=q
-                )
-            except Exception as error:
-                raise RuntimeError(f"IK failed for {side}, frame {t}, time {demo.time_s[t]}") from error
-            q = result["q"]
-            wrist = wrist_coordinates(q[:3], q[[6, 3, 4, 5]], base, previous)
-            previous = wrist[3:]
-            joint_q[t, wrist_ids] = wrist
-            joint_q[t, finger_ids] = q[7:]
-            state.qpos[:] = joint_q[t]
-            mujoco.mj_forward(model, state)
-            palm = state.body(hand["wrist_body"])
-            np.testing.assert_allclose(palm.xpos, q[:3], atol=2e-6, rtol=0)
-            if abs(np.dot(palm.xquat, q[[6, 3, 4, 5]])) < 1 - 1e-9:
-                raise ValueError(f"Wrist FK mismatch at {side} frame {t}")
-            wrists.append(palm.xpos.copy())
-            quats.append(palm.xquat.copy())
-            finger_values.append(q[7:].copy())
-            frames.append([np.r_[state.body(n).xpos, state.body(n).xquat].tolist() for n in names])
-            errors.append(result["frame_task_errors"])
-            iterations.append(result["num_optimization_iterations"])
-            if t % 100 == 0:
-                print(f"IK {side}: {t + 1}/{len(joint_q)} frames", flush=True)
-        for key, values in (
-            ("wrist_position", wrists),
-            ("wrist_wxyz", quats),
-            ("finger_joints", finger_values),
-            ("frames", frames),
-        ):
-            cells[f"robot_{side}_{key}"] = np.asarray(values).tolist()
-        cells[f"{side}_robot_finger_joint_names"] = fingers
-        cells[f"{side}_robot_frame_names"] = names
-        for key, source in (("positions", "pos"), ("normals", "normal"), ("part_ids", "id")):
-            cells[f"mano_{side}_object_contact_{key}"] = features[f"{side}_contact_{source}"].tolist()
-        report[side] = {
-            **settings,
-            "fk_max_error_m": fk_error,
-            "frame_task_names": list(solver.frame_tasks),
-            "frame_task_errors_m": errors,
-            "iterations": iterations,
-        }
-    lower, upper = model.jnt_range.T
-    invalid = ~np.isfinite(joint_q) | (joint_q < lower - 1e-5) | (joint_q > upper + 1e-5)
-    if invalid.any():
-        frame, joint = np.argwhere(invalid)[0]
-        raise ValueError(
-            f"Invalid IK at time {demo.time_s[frame]}, {semantics['joint_names'][joint]}={joint_q[frame, joint]}"
-        )
-    pq.write_table(pa.Table.from_pylist([cells]), output / "processed.parquet")
-    np.savez_compressed(
-        output / "robot_reference.npz", joint_q=joint_q, joint_names=semantics["joint_names"], time_s=demo.time_s
-    )
-    write_json(output / "checks" / "ik.json", report)
-
-
 def prepare(args):
     from .assets import prepare_assets
 
@@ -399,7 +201,7 @@ def seal(output):
     settings = ik_settings(task.dataset)
     ik_report = read_json(output / "checks/ik.json")
     if any(ik_report[side].get(key) != value for side in task.hand_sides for key, value in settings.items()):
-        raise ValueError("IK settings differ from the selected dataset recipe; rerun IK before sealing")
+        raise ValueError("IK settings differ from the current recipe of this dataset; rerun IK before sealing")
     print(seal_prepared(output, {**METHOD, **settings}), flush=True)
 
 

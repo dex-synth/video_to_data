@@ -39,21 +39,37 @@ task 由 [h2r_io/](../src/flash_chord/h2r/h2r_io/) 读取。该目录是 h2r_ben
 
 - 交互物体的根固定在 world 上：原生 reset 与虚拟物体控制都作用在自由根的 7 个坐标上。
 - `robot.name` 不是 `sharpa_wave`。
-- 数据集没有对应的上游 IK 配方（见下表）。
+- 数据集没有列出的 IK 缩放（见[数据集缩放](#数据集缩放)）。
 
-## 数据集配方
+## IK
 
-方法只在 IK 上按数据集选择自己的超参数，取自上游各数据集的 Sharpa 重定向入口（`robotic_grounding/scripts/retarget/<dataset>_to_sharpa.py`）。支持的数据集逐一列出；未列出的数据集直接报错，没有默认配方。
+每只参与手逐帧求解。frame task（腕、MCP、指尖的位置与姿态）、各项权重、求解器 `daqp`、每帧最多 100 次迭代、200 Hz 求解步长、收敛阈值 `1e-6` 和 `use_relative_frames=false` 与上游 `SharpaHandKinematics` 相同。以下三处是本适配的改动（[ik.py](../src/flash_chord/h2r/ik.py)、[ik_solver.py](../src/flash_chord/h2r/ik_solver.py)），不属于上游配方：
 
-| 数据集 | `mano_to_robot_scale` | 腕初值偏置 `wrist_offset_xyzw` | 上游入口 |
-| --- | --- | --- | --- |
-| ARCTIC | 1.0 | `[-0.5, 0.5, 0.5, 0.5]` | `arctic_to_sharpa.py` |
-| OakInk2 | 1.2 | 无 | `oakink2_to_sharpa.py` |
-| HOT3D | 1.2 | 无 | `hot3d_to_sharpa.py` |
-| TACO | 1.2 | 无 | `taco_to_sharpa.py` |
-| DexterHand | 1.2 | 无 | 无专用入口；取上游各 Sharpa 入口的通用默认值（九个入口中七个为 1.2，只有 ARCTIC 带腕初值偏置） |
+| 项 | 上游 | 本适配 |
+| --- | --- | --- |
+| 掌的参数化 | free-flyer，解出掌位姿后再换算到机器人的腕 | task 机器人的六个腕关节（XYZ 平移、roll／pitch／yaw）直接作为 QP 变量，解就是具名关节参考 |
+| 帧间项 | 无，仅以上一帧的解为初值 | 对全部关节加 posture task（`ik_joint_damping = 0.03`），目标为上一帧的解 |
+| 首帧初值 | MANO 腕系（ARCTIC 另带固定偏置），手指为零 | 掌 frame task 自身的目标换算成腕关节（取 `|pitch| ≤ π/2` 的分支），手指取限位中点 |
 
-`mano_to_robot_scale` 缩放相对腕部的人手目标，不缩放物体或计分轨迹；腕偏置只用于第一帧 IK 的初值。实际设置写入 `checks/ik.json` 与 binding；seal 拒绝与所选配方不一致的 IK 结果。几何检查会恢复 solver 初态及 FK 缓存，避免影响第一帧 IK。
+腕的三个转动关节在求解时不带限位。转动关节能到达任意角度，±6.2 rad 的范围只约束路径可以绕多远；限位若留在 QP 内，绕到限位的关节会停在那里，掌不再跟随目标。求解后把每个关节的整条路径平移最少的整圈数，使其落入关节范围；绕转超出范围时明确报错。腕平移与手指关节的限位仍在 QP 内。
+
+上游求解器只增加一个默认为空的 `extra_tasks` 参数（`robotic_grounding/retarget/hand_kinematics.py`），原有调用的行为不变。物体与静态环境不进入 IK，与上游相同。
+
+在 suite `261123-1025-h2r-v1-mj4` 的 50 个任务（89 只手）上与此前 free-flyer 的参考对照（同一份 `features.npz`）：各 frame task 的误差持平（指尖平均 11.0 → 11.1 mm，掌姿态平均 4.0° → 4.0°）；手指关节单帧跳变超过 0.5 rad 的帧由 745 个降到 11 个，腕转动关节由 74 个降到 12 个；每帧平均迭代数由 44 降到 14。这只核对了运动学参考，这份参考尚未用于训练。
+
+### 数据集缩放
+
+方法只在 IK 上按数据集选择 `mano_to_robot_scale`，取自上游各数据集的 Sharpa 重定向入口（`robotic_grounding/scripts/retarget/<dataset>_to_sharpa.py`）。支持的数据集逐一列出；未列出的数据集直接报错，没有默认值。
+
+| 数据集 | `mano_to_robot_scale` | 上游入口 |
+| --- | --- | --- |
+| ARCTIC | 1.0 | `arctic_to_sharpa.py` |
+| OakInk2 | 1.2 | `oakink2_to_sharpa.py` |
+| HOT3D | 1.2 | `hot3d_to_sharpa.py` |
+| TACO | 1.2 | `taco_to_sharpa.py` |
+| DexterHand | 1.2 | 无专用入口；取上游各 Sharpa 入口的通用默认值（九个入口中七个为 1.2） |
+
+`mano_to_robot_scale` 缩放相对腕部的人手目标，不缩放物体或计分轨迹。上游各入口的腕初值偏置不再使用：首帧从掌目标出发。实际设置写入 `checks/ik.json` 与 binding；seal 拒绝与当前配方不一致的 IK 结果。
 
 ## MANO
 
@@ -157,25 +173,25 @@ H2R 配方启用 `reset.skip_first_frame_settling=true`：先按原生规则采�
 | --- | --- |
 | `task/` | task 的独立副本（`h2r_io.export_task`，`task_id` 不变），含 `demo/`、`robot/`、装配后的 `scene.xml`；不回写源目录 |
 | `assets/robot.xml` | task 的机器人，显式写出 position actuator 的实际增益 |
-| `assets/ik_<side>.xml` | 参与手腕部以下的手指模型，供原生 free-flyer IK 使用 |
+| `assets/ik_<side>.xml` | task 机器人去掉另一只手后的单手模型，保留腕关节链，供 IK 使用 |
 | `assets/scene.xml` | demo 场景：交互物体原样保留，静态环境合并到最后一个 `support` body |
 | `features.npz` | 原生 MANO 关节坐标系和实际计算的接触标签 |
 | `processed.parquet` | 原生手位姿、手指、robot frames 和对象参考（只含参与手的列） |
 | `robot_reference.npz` | 按机器人关节名称排列的参考坐标 |
 | `checks/mano.json`、`checks/ik.json` | 人手几何核对、实际采样数、FK 和逐帧 IK 误差／迭代数 |
 | `preparation_timing.jsonl` | 各准备阶段的墙钟与状态；诊断记录，不进入 binding 的 `files`，不影响 prepared 身份 |
-| `h2r_binding.json` | 格式 `flashchord-h2r-v3`：`task_id`、`demo_id`、`robot_id`、数据集、参与手、时长、方法设置及方法产物 hash |
+| `h2r_binding.json` | 格式 `flashchord-h2r-v4`：`task_id`、`demo_id`、`robot_id`、数据集、参与手、时长、方法设置（含 IK 配方）及方法产物 hash |
 
 `task/` 由自身的 `task_id` 封存，每次加载时经 `h2r_io` 校验 task、demo、robot 的全部文件；binding 的 `files` 覆盖其余方法产物。所有运行资源均在准备目录内，XML 和 Parquet 使用相对资源路径；移动整个目录后可以重新加载。修改任何文件都会被拒绝。
 
-此前格式（`flashchord-h2r-v1`，绑定 human／robot bundle）的准备目录以及引用它的 checkpoint 不被读取，加载时报 `Unsupported FlashCHORD preparation ...: prepare again from a task directory`。旧 checkpoint 与结果全部作废，须从 task 目录重新准备和训练。
+`flashchord-h2r-v3` 的准备目录文件布局相同，参考来自此前的 free-flyer IK；它们及其 checkpoint 仍可加载，重新准备则生成 v4。更早的格式（`flashchord-h2r-v1`，绑定 human／robot bundle）的准备目录以及引用它的 checkpoint 不被读取，加载时报 `Unsupported FlashCHORD preparation ...: prepare again from a task directory`。旧 checkpoint 与结果全部作废，须从 task 目录重新准备和训练。
 
-调用链为 `h2r.prepare` → 原生 `read_mano.MANO`／`contact_utils`／`SharpaHandKinematics` → `h2r.reference` → `h2r.scene`／`H2rSharpaHands` → 原生环境与训练。方法专用代码集中在 [h2r/](../src/flash_chord/h2r/)，原生 loader、scene、sim 和 action 只增加局部入口。
+调用链为 `h2r.prepare`（特征）与 `h2r.ik` → 原生 `read_mano.MANO`／`contact_utils`／`SharpaHandKinematics` → `h2r.reference` → `h2r.scene`／`H2rSharpaHands` → 原生环境与训练。方法专用代码集中在 [h2r/](../src/flash_chord/h2r/)，原生 loader、scene、sim 和 action 只增加局部入口。
 
 ## 坐标、资产与控制核验
 
 - 保留 task 的 world 坐标、米、弧度、`wxyz` 和所有参考帧。
-- IK 使用任务机器人的手指几何与限位，保留原生任务权重、warm start、求解器与 task-site 方向；tip-site 位置来自任务机器人的 fingertip。准备时以非零多轴姿态比较 Pinocchio／MuJoCo FK，运行时比较 Newton 掌位姿与插值参考，并在参考采样时刻核对 DP、tip；中间时刻由插值腕／手指的 FK 生成，保持原生 Sharpa 绑定语义。
+- IK 使用任务机器人的腕关节链、手指几何与限位，保留原生任务权重、求解器与 task-site 方向；tip-site 位置来自任务机器人的 fingertip。准备时以非零多轴姿态比较 Pinocchio／MuJoCo FK（含腕关节），逐帧以任务机器人的 FK 读回掌位姿，运行时比较 Newton 掌位姿与插值参考，并在参考采样时刻核对 DP、tip；中间时刻由插值腕／手指的 FK 生成，保持原生 Sharpa 绑定语义。
 - 原生动作依旧计算 `q_target = q_ref * quat_rpy(residual)`，`processed_target` 仍为世界掌位姿。最后才转换为 `Rx(roll) Ry(pitch) Rz(yaw)` 与相对零位的 XYZ 平移；按当前真实关节状态选择连续分支，处理 ±π 和 gimbal lock。每只参与手的动作为 6 个腕残差加手指残差（Sharpa：28 维，双手 56 维），processed pose 每手多 1 维。此路径只提交位置目标，不额外施加原生 ball 腕 PD 力矩。腕旋转关节须为 ±6.2 rad 限位，否则在加载时拒绝。
 - 物体直接导入 MJCF；`ObjectAssetSpec.urdf_path` 沿用原生字段名，在 H2R 专用 scene 中指向 `assets/scene.xml`。不回退同名数据集资产、不再分解碰撞网格、不添加无限地面。保留固定连杆以便逐 body 核对惯量和 frame。
 - 机器人、物体、材料和 solver 参数以 task 为准，覆盖原生场景默认值。训练／方法内诊断的控制与积分时钟由 H2R experiment 决定（默认 20／100 Hz），与 task 的名义步长和评估步长无关；通用 `sim`／`scene.contact_friction` 默认值不覆盖 task。VOC、随机 reset 和训练课程仍为方法训练机制，不能用于共同评估。

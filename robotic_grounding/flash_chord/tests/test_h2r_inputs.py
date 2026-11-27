@@ -12,8 +12,9 @@ from flash_chord.configuration import compose_config
 from flash_chord.h2r.assets import SUPPORT_BODY, scene_xml
 from flash_chord.h2r.configuration import require_h2r_input
 from h2r_io import export_task
+from flash_chord.h2r.ik import ik_settings
 from flash_chord.h2r.inputs import BINDING, FORMAT, TIMING, load_input, load_prepared, seal_prepared, write_json
-from flash_chord.h2r.prepare import ik_settings, timed_stage
+from flash_chord.h2r.prepare import timed_stage
 from flash_chord.h2r.reference import JOINT_DRIVE, object_assets
 
 
@@ -91,8 +92,8 @@ def test_dataset_recipes_are_listed_without_a_default():
     names = ("arctic", "oakink2", "hot3d", "taco", "dexterhand")
     assert {name: ik_settings(name)["mano_to_robot_scale"] for name in names} == {
         "arctic": 1.0, "oakink2": 1.2, "hot3d": 1.2, "taco": 1.2, "dexterhand": 1.2}
-    assert ik_settings("dexterhand")["wrist_offset_xyzw"] is None
-    assert ik_settings("arctic")["wrist_offset_xyzw"] and ik_settings("taco")["wrist_offset_xyzw"] is None
+    assert {ik_settings(name)["ik_wrist"] for name in names} == {"task_joint_chain"}
+    assert {ik_settings(name)["ik_joint_damping"] for name in names} == {0.03}
     with pytest.raises(ValueError, match="No Sharpa IK recipe for dataset 'grab'"):
         ik_settings("grab")
 
@@ -106,6 +107,9 @@ def test_binding_identifies_the_task_and_rejects_other_inputs(tmp_path):
     write_json(binding_path, {**binding, "format": "flashchord-h2r-v2"})
     with pytest.raises(ValueError, match="Unsupported FlashCHORD preparation 'flashchord-h2r-v2'.*prepare again"):
         load_prepared(binding_path)
+    # A v3 preparation holds the same files, with references from the free-flying palm IK.
+    write_json(binding_path, {**binding, "format": "flashchord-h2r-v3"})
+    load_prepared(binding_path)
     write_json(binding_path, {**binding, "task_id": "0" * 64})
     with pytest.raises(ValueError, match="different task"):
         load_prepared(binding_path)

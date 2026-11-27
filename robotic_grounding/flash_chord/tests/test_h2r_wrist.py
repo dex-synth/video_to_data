@@ -7,6 +7,7 @@ import warp as wp
 from scipy.spatial.transform import Rotation
 
 from flash_chord.h2r.action import decode_wrist
+from flash_chord.h2r.ik import fit_wrist_turns
 from flash_chord.h2r.wrist import wrist_coordinates
 
 
@@ -82,3 +83,14 @@ def test_warp_wrist_target_matches_processed_world_pose(device):
     np.testing.assert_allclose(decoded[:, :3] + base, position, atol=1e-7)
     np.testing.assert_allclose(Rotation.from_euler("XYZ", decoded[:, 3:]).as_matrix(), rotation.as_matrix(), atol=2e-5)
     assert np.max(np.abs(decoded[:, 3:])) <= 6.2
+
+
+def test_solved_wrist_paths_move_by_whole_turns_into_the_joint_range():
+    ranges = np.array([[-6.2, 6.2]] * 3)
+    # The first hinge winds past its upper limit, the second past its lower one, the third stays inside.
+    path = np.array([[3.0, -7.0, 0.5], [7.0, -3.0, 6.1]])
+    fitted = fit_wrist_turns(path, ranges, "left")
+    np.testing.assert_allclose(fitted - path, 2 * np.pi * np.array([[-1.0, 1.0, 0.0]] * 2), atol=1e-12)
+    assert np.all((fitted >= ranges[:, 0]) & (fitted <= ranges[:, 1]))
+    with pytest.raises(ValueError, match="left wrist winds"):
+        fit_wrist_turns(np.array([[-6.5, 0.0, 0.0], [6.5, 0.0, 0.0]]), ranges, "left")

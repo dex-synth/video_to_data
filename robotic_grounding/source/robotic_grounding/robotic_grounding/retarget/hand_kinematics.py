@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Sequence
 
 import numpy as np
 import pink
@@ -10,7 +10,7 @@ import viser
 from loop_rate_limiters import RateLimiter
 from pink import solve_ik
 from pink.limits import ConfigurationLimit, VelocityLimit
-from pink.tasks import FrameTask, RelativeFrameTask
+from pink.tasks import FrameTask, RelativeFrameTask, Task
 from scipy.spatial.transform import Rotation as R
 
 from robotic_grounding.retarget.params import (
@@ -336,8 +336,12 @@ class HandKinematics:
         source_joints_wxyz: torch.Tensor | np.ndarray,
         source_to_robot_scale: float = 1.0,
         qpos: Optional[np.ndarray] = None,
+        extra_tasks: Sequence[Task] = (),
     ) -> dict[str, Any]:
-        """Compute the hand kinematics."""
+        """Compute the hand kinematics.
+
+        ``extra_tasks`` join the frame tasks in every QP; they do not enter the convergence test.
+        """
         # 0. Move to numpy
         if isinstance(source_joints, torch.Tensor):
             source_joints = source_joints.detach().cpu().numpy()
@@ -350,7 +354,7 @@ class HandKinematics:
             source_joints_wxyz=source_joints_wxyz,
             source_to_robot_scale=source_to_robot_scale,
         )
-        tasks = [*self.frame_tasks.values()]
+        tasks = [*self.frame_tasks.values(), *extra_tasks]
 
         # 2. Set the target for the relative frame tasks
         if self.use_relative_frames:

@@ -59,18 +59,20 @@ def robot_xml(robot, destination):
 
 
 def ik_xml(robot, side, wrist_body, state, destination):
-    """One hand below its wrist body, for the native free-flyer IK."""
+    """One hand on its wrist joint chain, for the IK: the task robot without its other hand."""
     from robotic_grounding.retarget import SHARPA_WAVE_XMLS_DIR
 
     ik = copy.deepcopy(robot)
-    palm = copy.deepcopy(ik.find(f".//body[@name='{wrist_body}']"))
-    palm.attrib.pop("pos", None)
-    palm.attrib.pop("quat", None)
-    for joint in list(palm.findall("joint")):
-        palm.remove(joint)
     world = ik.find("worldbody")
-    world.clear()
-    world.append(palm)
+    parents = {child: node for node in world.iter() for child in node}
+    # Keep the bodies from the world down to the palm, and everything below the palm.
+    node = ik.find(f".//body[@name='{wrist_body}']")
+    while node is not world:
+        parent = parents[node]
+        for sibling in list(parent):
+            if sibling is not node and (parent is world or sibling.tag == "body"):
+                parent.remove(sibling)
+        node = parent
     for tag in ("contact", "actuator", "keyframe"):
         for node in ik.findall(tag):
             ik.remove(node)
@@ -142,7 +144,7 @@ def prepare_assets(task, output):
     robot = robot_xml(task.robot, output / "robot.xml")
     state = mujoco.MjData(model := mujoco.MjModel.from_xml_path(str(output / "robot.xml")))
     mujoco.mj_forward(model, state)
-    # IK keeps its free-flyer parameterization, using the exact common hand subtree.
+    # IK solves each hand over its own wrist joints, on the exact common hand subtree.
     for side in task.hand_sides:
         wrist_body = task.robot.semantics["hands"][side]["wrist_body"]
         ik_xml(robot, side, wrist_body, state, output / f"ik_{side}.xml")

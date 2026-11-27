@@ -11,7 +11,10 @@ __all__ = ["BINDING", "DIGITS", "FORMAT", "TIMING", "TRAINING_CLOCKS", "frame_na
 
 # v1 bound the former human/robot bundles. v3: the training scene keeps MuJoCo's default hull limit for
 # meshes without maxhullvert, as the task model does; v2 checkpoints trained with Newton's limit of 64.
-FORMAT = "flashchord-h2r-v3"
+# v4: the IK solves over the task's wrist joints with joint damping (ik.py); v3 references came from the
+# native free-flying palm. Both hold the same files, so v3 preparations and their checkpoints still load.
+FORMAT = "flashchord-h2r-v4"
+READABLE_FORMATS = ("flashchord-h2r-v3", FORMAT)
 BINDING = "h2r_binding.json"
 # Wall-clock record of the preparation stages; a diagnostic outside the sealed method files.
 TIMING = "preparation_timing.jsonl"
@@ -47,9 +50,9 @@ def load_prepared(binding_path):
     """The binding of a prepared directory and its sealed task; other formats and changed files are rejected."""
     path = Path(binding_path).resolve()
     binding = read_json(path)
-    if binding.get("format") != FORMAT:
-        raise ValueError(f"Unsupported FlashCHORD preparation {binding.get('format')!r} (expected {FORMAT}): "
-                         f"prepare again from a task directory")
+    if binding.get("format") not in READABLE_FORMATS:
+        raise ValueError(f"Unsupported FlashCHORD preparation {binding.get('format')!r} (expected one of "
+                         f"{', '.join(READABLE_FORMATS)}): prepare again from a task directory")
     verify_files(path.parent, binding["files"])
     task = load_input(path.parent / "task")
     if task.task_id != binding["task_id"]:

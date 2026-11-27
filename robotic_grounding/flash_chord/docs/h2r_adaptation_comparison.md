@@ -7,7 +7,7 @@
 | original | 上游 v0.4.0，commit `8c778f905cb35f76f8e6cd6e2ea486da4fb9e0ef`，`experiment=sharpa_flash_sac` |
 | 当前 H2R | fork 分支 `unified-task-distribution`：输入为一个 h2r_bench task 目录，评估协议为 `h2r-evaluation-v2`；默认 `experiment=h2r_sharpa_flash_sac` |
 
-当前版本保留原生 IK、FlashSAC 主体、观测、奖励与 VOC 课程，同时适配共同输入、机器人和物理评估，并修改部分训练行为。因此应称为 **FlashCHORD 的 H2R 适配配方**，不能直接等同于未经修改的 original。表中的“一致”仅指该行列出的设置或逻辑。
+当前版本保留原生 IK 的目标与权重、FlashSAC 主体、观测、奖励与 VOC 课程，同时适配共同输入、机器人和物理评估，并修改部分训练行为。因此应称为 **FlashCHORD 的 H2R 适配配方**，不能直接等同于未经修改的 original。表中的“一致”仅指该行列出的设置或逻辑。
 
 ## 输入与重定向
 
@@ -23,12 +23,15 @@
 | MANO 与接触特征主体 | 原生 MANO、原生 fingertip 顶点、接触检测及逐 link 聚合；接触距离阈值 `0.01 m` | 关节坐标系来自原生 MANO 层，原生 fingertip 顶点、接触检测与逐 link 聚合一致；关节位置与表面取 demo 的解码结果（与原生解码相差 < 0.1 mm） |
 | 接触表面采样 | 每部件请求 4096 点；采样调用不指定 seed | 点数一致；固定第 `i` 个部件的 seed 为 `1+i`（从 0 编号），记录实际采样数 |
 | 无效接触投影 | 直接保存原生聚合／投影结果 | 若法向长度 ≤ `1e-6` 或部件 ID ≤ 0，清空该接触槽；有效法向归一化 |
-| IK 模型 | V2D Sharpa MJCF | 从共同机器人派生手指模型，使用共同几何和限位；保留原生 task-site 朝向，tip-site 位置采用共同 fingertip |
-| IK 求解与任务参数 | `SharpaHandKinematics`；`daqp`；最多 100 次迭代；200 Hz 求解步长；收敛阈值 `1e-6`；原生任务权重；逐帧 warm start；`use_relative_frames=false` | 一致 |
-| ARCTIC IK 参数 | `mano_to_robot_scale=1.0`；腕初始偏置 `xyzw=[-0.5,0.5,0.5,0.5]` | 一致 |
-| OakInk2、HOT3D、TACO IK 参数 | `mano_to_robot_scale=1.2`；腕初始偏置 `None` | 一致 |
+| IK 模型 | V2D Sharpa MJCF，free-flyer 掌 | 从共同机器人派生单手模型，保留其六个腕关节，使用共同几何和限位；保留原生 task-site 朝向，tip-site 位置采用共同 fingertip |
+| IK 求解与任务参数 | `SharpaHandKinematics`；`daqp`；最多 100 次迭代；200 Hz 求解步长；收敛阈值 `1e-6`；原生任务权重；`use_relative_frames=false` | 一致 |
+| IK 的掌参数化 | free-flyer；解出的掌位姿再换算到腕 | 六个腕关节是 QP 变量；腕转动关节求解时不带限位，求解后按整圈平移到关节范围内 |
+| IK 的帧间项 | 无；逐帧 warm start | 逐帧 warm start，并对全部关节加 posture task（代价 `0.03`），目标为上一帧的解 |
+| IK 首帧初值 | MANO 腕系；ARCTIC 另带腕偏置 `xyzw=[-0.5,0.5,0.5,0.5]`；手指为零 | 掌 frame task 的目标换算成腕关节；手指取限位中点；不使用数据集腕偏置 |
+| ARCTIC IK 缩放 | `mano_to_robot_scale=1.0` | 一致 |
+| OakInk2、HOT3D、TACO IK 缩放 | `mano_to_robot_scale=1.2` | 一致 |
 
-IK 的 `mano_to_robot_scale` 缩放相对腕部的人手目标，不缩放共同物体或计分轨迹。ARCTIC、OakInk2、HOT3D、TACO 各自对应上游的 Sharpa 重定向入口；DexterHand 没有上游入口，取这些入口的通用默认值（1.2，无腕初值偏置）。未列出的数据集没有默认配方；支持的结构与原生限制见 [H2R 工作流](h2r_inputs.md)。
+IK 的 `mano_to_robot_scale` 缩放相对腕部的人手目标，不缩放共同物体或计分轨迹。ARCTIC、OakInk2、HOT3D、TACO 各自对应上游的 Sharpa 重定向入口；DexterHand 没有上游入口，取这些入口的通用默认值（1.2）。掌参数化、帧间项与首帧初值的改动见 [H2R 工作流的 IK 一节](h2r_inputs.md#ik)。未列出的数据集没有默认配方；支持的结构与原生限制见 [H2R 工作流](h2r_inputs.md)。
 
 ## 机器人、动作与物理
 
@@ -120,4 +123,4 @@ H2R 将 replay 容量减半以适配单卡显存。2026-11-22 在 RTX 5090 上�
 | `experiment=sharpa_flash_sac` | 已恢复原生配方、Sharpa URDF／必要网格、ball 腕、20 Hz／5 子步和 0.5× 速度；仍共享本 fork 的 backend 与数值保护改动，不等于独立 original checkout |
 | G1／Dexmate／PPO／SONIC | 相关公开训练入口及专用资产已移除；不属于当前 H2R 支持范围 |
 
-核对依据：[H2R 配方](../src/flash_chord/configs/experiment/h2r_sharpa_flash_sac.yaml)、[原生配方](../src/flash_chord/configs/experiment/sharpa_flash_sac.yaml)、[FlashSAC 参数](../src/flash_chord/configs/training/reference_flash_sac.yaml)、[默认课程](../src/flash_chord/configs/curriculum/tracking_250m_mixed_reset.yaml)、[准备代码](../src/flash_chord/h2r/prepare.py)、[动作适配](../src/flash_chord/h2r/action.py)、[场景适配](../src/flash_chord/h2r/scene.py)、[外部控制器](../src/flash_chord/h2r/controller.py)，以及 original commit 的对应文件。表中比较以源码和 Hydra 合成配置为依据；“一致”不表示已证明完整训练或物理轨迹等价。
+核对依据：[H2R 配方](../src/flash_chord/configs/experiment/h2r_sharpa_flash_sac.yaml)、[原生配方](../src/flash_chord/configs/experiment/sharpa_flash_sac.yaml)、[FlashSAC 参数](../src/flash_chord/configs/training/reference_flash_sac.yaml)、[默认课程](../src/flash_chord/configs/curriculum/tracking_250m_mixed_reset.yaml)、[准备代码](../src/flash_chord/h2r/prepare.py)、[IK](../src/flash_chord/h2r/ik.py)、[动作适配](../src/flash_chord/h2r/action.py)、[场景适配](../src/flash_chord/h2r/scene.py)、[外部控制器](../src/flash_chord/h2r/controller.py)，以及 original commit 的对应文件。表中比较以源码和 Hydra 合成配置为依据；“一致”不表示已证明完整训练或物理轨迹等价。
