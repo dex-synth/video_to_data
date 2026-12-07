@@ -272,7 +272,7 @@ requires-dist = [
     { name = "coacd", specifier = "==1.0.11" },
     { name = "distrax", marker = "extra == 'train'", specifier = "==0.1.9" },
     { name = "flax", marker = "extra == 'train'", specifier = "==0.12.7" },
-    { name = "h2r-io", git = "https://github.com/DexRetargetBench/h2r-bench.git?subdirectory=packages%2Fh2r-io&tag=h2r-io-v0.1.0" },
+    { name = "h2r-io", git = "https://github.com/DexRetargetBench/h2r-bench.git?subdirectory=packages%2Fh2r-io&tag=h2r-io-v0.2.0" },
     { name = "hydra-core", specifier = "==1.3.2" },
     { name = "imageio-ffmpeg", specifier = "==0.6.0" },
     { name = "imgui-bundle", specifier = "==1.92.801" },
@@ -395,8 +395,8 @@ wheels = [
 
 [[package]]
 name = "h2r-io"
-version = "0.1.0"
-source = { git = "https://github.com/DexRetargetBench/h2r-bench.git?subdirectory=packages%2Fh2r-io&tag=h2r-io-v0.1.0#b440cf9d068688c5585623a38737da8eb0076159" }
+version = "0.2.0"
+source = { git = "https://github.com/DexRetargetBench/h2r-bench.git?subdirectory=packages%2Fh2r-io&tag=h2r-io-v0.2.0#68d7f7687cba3c991c87719b8cd7aae156b4f362" }
 dependencies = [
     { name = "numpy" },
 ]

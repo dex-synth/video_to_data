@@ -1,8 +1,8 @@
 # h2r_bench 工作流：Sharpa Wave
 
-`flash_chord.h2r` 的唯一输入是一个 h2r_bench **task 目录**（`h2r-task-v1`，独立打包或位于 suite 内）。它包含一个 demo、一个 robot 及两者装配后的完整物理模型。方法侧据此生成原生 MANO 关节坐标系、接触、Sharpa IK 和 FlashCHORD 参考。Bench 无需安装本方法的训练依赖。
+`flash_chord.h2r` 的唯一输入是一个 h2r_bench **task 目录**（suite v0.1 的 `h2r-task-v1` 或 suite v0.4 的 `h2r-task-v2`，独立打包或位于 suite 内）。它包含一个 demo、一个 robot 及两者装配后的完整物理模型。方法侧据此生成原生 MANO 关节坐标系、接触、Sharpa IK 和 FlashCHORD 参考。Bench 无需安装本方法的训练依赖。
 
-task 由 [h2r_io/](../src/flash_chord/h2r/h2r_io/) 读取。该目录是 h2r_bench 加载器的副本（`h2r-bench export-loader` 导出，`SOURCE.json` 记录来源），不在本仓库修改，并排除在 linter 之外；`h2r-bench check-loader src/flash_chord/h2r/h2r_io` 核对它与 bench 一致。四个数据集（ARCTIC、OakInk2、HOT3D、TACO）的 task 格式相同，本方法没有按数据集区分结构的代码。
+task 由 h2r_bench 加载器 `h2r_io`（包 `h2r-io`，`tool.uv.sources` 钉在 tag `h2r-io-v0.2.0`，三个环境 `.venv`、`.venv-loader`、`.venv-ik` 装同一版本）读取；它读取两种 task 格式。四个数据集（ARCTIC、OakInk2、HOT3D、TACO）的 task 格式相同，本方法没有按数据集区分结构的代码。
 
 `scripts/train_flash_sac.py` 默认选择 `h2r_sharpa_flash_sac`，同时保留显式 `experiment=sharpa_flash_sac` 原生 Sharpa 对照入口。H2R 的训练、续训、诊断与 viewer 严格校验封存输入；原生入口消费普通 ManoSharpaData Parquet 及其物体／支撑资产，不接受混用的 H2R 机器人或动作配置。Dexmate、G1 和 PPO 入口未恢复。
 
@@ -185,7 +185,7 @@ H2R 配方启用 `reset.skip_first_frame_settling=true`：先按原生规则采�
 
 `task/` 由自身的 `task_id` 封存，每次加载时经 `h2r_io` 校验 task、demo、robot 的全部文件；binding 的 `files` 覆盖其余方法产物。所有运行资源均在准备目录内，XML 和 Parquet 使用相对资源路径；移动整个目录后可以重新加载。修改任何文件都会被拒绝。
 
-v5 对应 suite v0.1 的 `vw_free_sharpa_wave`（自由腕、总含两只手）。此前的格式（v4 及更早，针对带铰链腕关节的旧机器人或 human／robot bundle）的准备目录以及引用它们的 checkpoint 不被读取，加载时报 `Unsupported FlashCHORD preparation ...: prepare again from a task directory`。旧 checkpoint 与结果全部作废，须从 task 目录重新准备和训练。
+v5 对应 `vw_free_sharpa_wave`（自由腕、总含两只手），覆盖 suite v0.1 与 v0.4。v0.4 与 v0.1 对方法的差别都在 task 内：手指目标裁剪、接触摩擦、物体关节参数，由 binding 的 `robot_id`／`task_id` 区分，训练代码路径不变，因此不升格式。此前的格式（v4 及更早，针对带铰链腕关节的旧机器人或 human／robot bundle）的准备目录以及引用它们的 checkpoint 不被读取，加载时报 `Unsupported FlashCHORD preparation ...: prepare again from a task directory`。旧 checkpoint 与结果全部作废，须从 task 目录重新准备和训练。
 
 调用链为 `h2r.prepare`（特征）与 `h2r.ik` → 原生 `read_mano.MANO`／`contact_utils`／`SharpaHandKinematics` → `h2r.reference` → `h2r.scene`／`H2rSharpaHands` → 原生环境与训练。方法专用代码集中在 [h2r/](../src/flash_chord/h2r/)，原生 loader、scene、sim 和 action 只增加局部入口。
 
@@ -194,7 +194,7 @@ v5 对应 suite v0.1 的 `vw_free_sharpa_wave`（自由腕、总含两只手）�
 - 保留 task 的 world 坐标、米、弧度、`wxyz` 和所有参考帧。
 - IK 使用任务机器人的腕关节链、手指几何与限位，保留原生任务权重、求解器与 task-site 方向；tip-site 位置来自任务机器人的 fingertip。准备时以非零多轴姿态比较 Pinocchio／MuJoCo FK（含腕关节），逐帧以任务机器人的 FK 读回掌位姿，运行时比较 Newton 掌位姿与插值参考，并在参考采样时刻核对 DP、tip；中间时刻由插值腕／手指的 FK 生成，保持原生 Sharpa 绑定语义。
 - 原生动作依旧计算 `q_target = q_ref * quat_rpy(residual)`，`processed_target` 每手为世界掌位姿（xyz、wxyz）加手指目标；掌即自由腕的 body，位姿直接是腕目标。每只参与手的动作为 6 个腕残差加手指残差（Sharpa：28 维，双手 56 维）。
-- 腕由机器人的位姿伺服驱动（[action.py](../src/flash_chord/h2r/action.py)），与评估中 UniSim 的 floating-root servo 同一控制律：每个物理子步，世界系力 `kp_t (p* − p) − kd_t v_origin`，体坐标力矩 `kp_r axis_angle(q⁻¹ q*)`（最短弧）`− kd_r ω_body`，增益取自 `pose_servos`，无限幅；折算为质心处的世界 wrench 写入 `body_f`，由 Newton 传给 MuJoCo 的 `xfrc_applied`。手指仍为位置目标。不参与的手以同一伺服保持停放位姿，手指保持参考值。
+- 腕由机器人的位姿伺服驱动（[action.py](../src/flash_chord/h2r/action.py)），与评估中 UniSim 的 floating-root servo 同一控制律：每个物理子步，世界系力 `kp_t (p* − p) − kd_t v_origin`，体坐标力矩 `kp_r axis_angle(q⁻¹ q*)`（最短弧）`− kd_r ω_body`，增益取自 `pose_servos`，无限幅；折算为质心处的世界 wrench 写入 `body_f`，由 Newton 传给 MuJoCo 的 `xfrc_applied`。手指仍为位置目标；机器人声明 `ctrl_limited`（suite v0.2 起）时，目标裁剪到 `ctrlrange`：`assets/robot.xml` 写出 task 的 `ctrllimited`／`ctrlrange`，MuJoCo-Warp 与评估同样裁剪，方法侧不另行处理。不参与的手以同一伺服保持停放位姿，手指保持参考值。
 - 物体直接导入 MJCF；`ObjectAssetSpec.urdf_path` 沿用原生字段名，在 H2R 专用 scene 中指向 `assets/scene.xml`。不回退同名数据集资产、不再分解碰撞网格、不添加无限地面。保留固定连杆以便逐 body 核对惯量和 frame。
 - 机器人、物体、材料和 solver 参数以 task 为准，覆盖原生场景默认值。训练／方法内诊断的控制与积分时钟由 H2R experiment 决定（默认 20／100 Hz），与 task 的名义步长和评估步长无关；通用 `sim`／`scene.contact_friction` 默认值不覆盖 task。VOC、随机 reset 和训练课程仍为方法训练机制，不能用于共同评估。
 
@@ -211,6 +211,8 @@ H2R 配方设置 `sim.njmax=1024`，为每个 world 分配约束容量。solver 
 `tests/test_h2r_physics.py` 让方法模型与 task 模型（同为 MJWarp、同一训练步长）从同一状态、以同一目标推进四个控制步，同时推进一份起点移动几个 float32 刻度（机器人关节 2e-7、物体位置 2e-8–6e-8 m）的 task 模型作为舍入参照。方法模型相对 task 模型的偏差（机器人关节与速度、物体位置与姿态）不得超过舍入参照偏差的 3 倍，也不低于固定下限（关节 2e-5、速度 2e-3、物体 1e-5）：手指合拢或轻物体夹在夹子之间的起点会自行放大舍入，固定的小界限对它们不成立。在 ARCTIC 铰接盒上，修正前盒子姿态偏差 5.8e-3 rad（与迁移前的代码在同一输入上相同），舍入参照不到 1e-6；修正后位置 2.4e-7 m、姿态 2.9e-7 rad，接触点数逐子步一致。ARCTIC、OakInk2 双物体、TACO、OakInk2 夹子四个检查任务的两种情形都通过。
 
 suite v0.1 的五个检查任务（各数据集一个）中，ARCTIC 与 TACO 两种情形都通过；HOT3D、DexterHand 和 OakInk2 在接触情形下超界，物体抬起的情形都通过。超界的三个任务首帧都有穿透：IK 不考虑碰撞，HOT3D 的无名指与小指互相穿透 3.4 mm，DexterHand 的手指之间穿透达 12 mm、手掌插入方块 6 mm；OakInk2 的 demo 初始状态里两个物体互相穿透 3 mm。穿透的恢复把两种模型之间唯一的差别——元素顺序——放大了：方法模型先导入机器人、静态环境合并在最后的 `support` 上，task 场景先列物体。把 task 场景在内存中改成方法的顺序后，HOT3D 与 DexterHand 都在舍入参照之内。OakInk2 不随顺序变化：被穿透的物体姿态差在第一个控制步达到 4.3e-5 rad，此后衰减（三个控制步后 1.6e-6 rad），位置差小于 1e-6 m，接触数逐步相同，属于下面 HOT3D 例外的同类瞬态。
+
+suite v0.4 的七个检查任务（ARCTIC 盒子、手机、华夫机，OakInk2、HOT3D、TACO、DexterHand 各一）中，ARCTIC 三例与 OakInk2 两种情形都通过；HOT3D 与 DexterHand 在接触情形下超界，与 v0.1 相同。TACO 时过时不过（2026-12-07 运行 6 次，3 次超界，含物体抬起的情形；v0.1 同样运行 6 次都通过）：首帧参考里右手小指 CMC 恰在下限 0，残差使目标低于下限，v0.4 裁剪后目标正落在限位上，接触把该关节推到约 −0.14 rad，关节在限位约束的接通与断开之间切换。按随机符号移动起点 2e-7 时，task 模型自身的舍入参照偏差达 0.1 rad，方法偏差 1.3e-3–1.7e-3 rad 在其范围内；超界是 GPU 非确定性在这一敏感状态下越过单一方向舍入参照的 3 倍界，不是适配差异。
 
 `test_immediate_training_reset_matches_deployment_state_and_clock`、`test_rollout_errors_use_recorded_state_timestamp` 和部署一致性检查只核对时钟、记录和数值通路，在关闭关节越界终止与跟踪阈值终止的环境中运行：TACO 的首帧 IK 让小指与拇指插入桌面 2.1–2.4 cm、DexterHand 的手指互相穿透，接触力在第一个控制步就把小指 CMC 推出 50% 裕度的限位，训练配方下这样的 episode 立即终止。
 

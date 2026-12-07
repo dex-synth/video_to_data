@@ -33,7 +33,7 @@ CUDA and local-sequence integration coverage.
 The H2R adapter has two module entry points: `h2r.prepare` builds the immutable method reference from one
 h2r_bench task directory, and `h2r.evaluation` serves the native controller over the benchmark socket
 (`h2r-evaluation-v2`). Tasks and the wire protocol come from the h2r_bench loader `h2r_io` (package `h2r-io`,
-pinned to the h2r_bench tag `h2r-io-v0.1.0` in `tool.uv.sources`). Training and visualization use the scripts above.
+pinned to the h2r_bench tag `h2r-io-v0.2.0` in `tool.uv.sources`). Training and visualization use the scripts above.
 `h2r/configuration.py` checks sealed input identity and selects the task's participating hands before training,
 resume, evaluation, policy viewing and replay; native checkpoints and task-changing overrides are rejected.
 Commands and regression inputs are documented in

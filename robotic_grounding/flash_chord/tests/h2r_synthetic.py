@@ -95,7 +95,7 @@ def write_demo(path, objects, extra, sides, dataset, frames=4):
 
 
 def write_robot(path, name, units="pose_wxyz"):
-    """A robot packaged whole: both hands, each a free wrist commanded by its pose (h2r-robot-v2)."""
+    """A robot packaged whole: both hands, each a free wrist commanded by its pose (h2r-robot-v3)."""
     sides = ("left", "right")
     (path / "assets").mkdir(parents=True)
     for file in ("robot.xml", "assets/robot.urdf", *(f"assets/{side}.urdf" for side in sides)):
@@ -110,7 +110,7 @@ def write_robot(path, name, units="pose_wxyz"):
         "arm": "vw_free", "hand": "sharpa_wave", "joint_names": joints, "joint_units": [units] * len(joints),
         "joint_groups": {}, "hands": hands, "body_names": [], "pose_servos": servos}))
     (path / "compiled.json").write_text(json.dumps({"joints": {joint: {"unit": units} for joint in joints}}))
-    robot_io.seal_robot(path, name, sides, mjcf="robot.xml", urdf="assets/robot.urdf",
+    robot_io.seal_robot(path, name, sides, input_key="recipe", mjcf="robot.xml", urdf="assets/robot.urdf",
                         hand_urdfs={side: f"assets/{side}.urdf" for side in sides})
 
 
@@ -130,5 +130,5 @@ def write_task(path, structure="hinged_box", *, robot="vw_free_sharpa_wave", dat
     (path / "scene.xml").write_text(f"<mujoco>{head}<worldbody>{world}</worldbody>{contact}</mujoco>")
     joints = {name: {"armature": 0.0, "friction": 0.0005} for _, described in objects.values() for name in described}
     (path / "compiled.json").write_text(json.dumps({"base_scene": {"joints": joints}}))
-    task_io.seal_task(path, "demo", "robot")
+    task_io.seal_task(path, "demo", "robot", revision="synthetic")
     return path
