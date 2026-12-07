@@ -17,7 +17,7 @@ for _flag in ("--xla_gpu_deterministic_ops=true", "--xla_gpu_autotune_level=0"):
         _flags.append(_flag)
 os.environ["XLA_FLAGS"] = " ".join(_flags)
 
-from h2r_io import client
+from h2r_io import client, joint_layout
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -39,7 +39,7 @@ from flash_chord.training.flash_sac.evaluation import load_policy_for_inference
 from flash_chord.utils.quat import quat_rotate_xyzw
 
 from .action import H2rActionConfig
-from .inputs import BINDING, TRAINING_CLOCKS, load_prepared, sha256
+from .inputs import BINDING, IDLE_WRIST_POSE, TRAINING_CLOCKS, load_prepared, reference_pose, sha256
 from .reference import load_h2r
 from .robot import H2rSharpaHands
 from .scene import build_h2r_scene
@@ -55,9 +55,13 @@ def controller_information(checkpoint):
 
 
 def initial_robot(prepared):
-    """The robot pose proposed for the start of every episode: the first frame of the prepared IK, by joint name."""
-    with np.load(Path(prepared) / "robot_reference.npz", allow_pickle=False) as data:
-        return dict(zip(data["joint_names"].tolist(), data["joint_q"][0].tolist()))
+    """The robot pose proposed for the start of every episode: the first frame of the prepared reference, by
+    joint name (a wrist pose joint as [x, y, z, qw, qx, qy, qz]; an idle hand at its parked pose)."""
+    return reference_pose(prepared, 0)
+
+
+def finger_joints(semantics):
+    return {name for hand in semantics["hands"].values() for name in hand["fingers"]["joints"]}
 
 
 def deployment_start(checkpoint, prepared, initial_hand="selected"):
@@ -88,12 +92,12 @@ def deployment_start(checkpoint, prepared, initial_hand="selected"):
     if saved["status"] == "screen_success_only" and saved.get("n_screen_success", 0) <= 0:
         raise ValueError(f"Saved initial hand lacks a successful screening rollout: {sidecar}")
     proposed = saved["initial_robot"]
-    if (not isinstance(proposed, dict) or proposed.keys() != pose.keys()
-            or any(type(q) not in (int, float) or not np.isfinite(q) for q in proposed.values())):
-        raise ValueError(f"Invalid saved initial joint positions in {sidecar}")
     semantics = json.loads((prepared / "task/robot/semantics.json").read_bytes())
-    fingers = {name for hand in semantics["hands"].values() for name in hand["finger_joints"]}
-    if any(abs(proposed[name] - pose[name]) > 1e-6 for name in pose.keys() - fingers):
+    fingers = finger_joints(semantics)
+    if (not isinstance(proposed, dict) or proposed.keys() != pose.keys()
+            or any(type(proposed[name]) not in (int, float) or not np.isfinite(proposed[name]) for name in fingers)):
+        raise ValueError(f"Invalid saved initial joint positions in {sidecar}")
+    if any(not np.allclose(proposed[name], pose[name], rtol=0, atol=1e-6) for name in pose.keys() - fingers):
         raise ValueError(f"Saved initial hand changes the wrist pose in {sidecar}")
     pose.update({name: proposed[name] for name in fingers})
     return pose, {**info, "initial_hand_sha256": hashlib.sha256(payload).hexdigest()}
@@ -171,12 +175,24 @@ class Controller:
             self.actor, self.policy, self.key, _ = load_policy_for_inference(
                 str(checkpoint), training, jnp.zeros((1, self.observation.observation_dim)),
                 self.action.action_dim, deterministic=True, device=self.policy_device)
+        # The evaluation's q and v layouts: a pose joint takes 7 q columns (xyz, wxyz) and 6 v columns
+        # (MuJoCo's free-joint velocity: world linear velocity of its origin, body-frame angular velocity).
+        self.layout = joint_layout({"joint_names": hello["joint_names"], "joint_units": hello["joint_units"]})
         scalar = self.scene.layout.scalar_joints
+        self.servos = self.model.h2r_wrist_servos
         self.names = list(scalar.names)
-        if set(self.names) != set(hello["joint_names"]) or len(hello["joint_names"]) != len(self.names):
+        if (set(self.names) | {servo.joint for servo in self.servos} != set(hello["joint_names"])
+                or any(hello["joint_units"][hello["joint_names"].index(s.joint)] != "pose_wxyz" for s in self.servos)):
             raise ValueError("Robot joint names differ")
         self.q_ids, self.dof_ids = list(scalar.q_ids), list(scalar.dof_ids)
-        self.columns = [hello["joint_names"].index(name) for name in self.names]
+        self.columns = [self.layout[name][0].start for name in self.names]
+        self.velocity_columns = [self.layout[name][1].start for name in self.names]
+        # The task's fingers follow the policy; an idle hand's fingers and wrist hold their parked reference.
+        task_fingers = {d for side in self.scene.layout.sides for d in self.scene.layout.hand(side).finger_dof_ids}
+        parked = self.scene.robot_reference.joint_q[0]
+        self.idle_fingers = {name: float(parked[q]) for name, q, d in zip(self.names, self.q_ids, self.dof_ids)
+                             if d not in task_fingers}
+        self.processed_starts = dict(zip(self.action.sides, self.action.buffers.layout.hand_processed_starts))
         self.bodies_per_world = self.model.body_count // self.count
         self.body_names = [label.rsplit("/", 1)[-1]
                            for label in self.model.body_label[:self.bodies_per_world]]
@@ -202,7 +218,7 @@ class Controller:
         self.finished = set()
 
     def start(self):
-        """Every episode starts at the reference's first frame; the period is the trained control period."""
+        """Every episode starts at the reference's first frame (or the selected hand); an idle hand parked."""
         return client.start_request(
             self.hello, method=METHOD, controller=self.controller_info,
             control_dt_s=self.control_dt,
@@ -234,8 +250,20 @@ class Controller:
                 raise ValueError("Frame time differs from tick")
             self.last_tick[identity] = tick
             phase[world] = tick // self.control_ticks
-            q[world, self.q_ids] = finite_array(frame["robot_q"], (len(self.names),), "robot_q")[self.columns]
-            dq[world, self.dof_ids] = finite_array(frame["robot_dq"], (len(self.names),), "robot_dq")[self.columns]
+            robot_q = finite_array(frame["robot_q"], (max(c.stop for c, _ in self.layout.values()),), "robot_q")
+            robot_dq = finite_array(frame["robot_dq"], (max(v.stop for _, v in self.layout.values()),), "robot_dq")
+            q[world, self.q_ids] = robot_q[self.columns]
+            dq[world, self.dof_ids] = robot_dq[self.velocity_columns]
+            for servo in self.servos:
+                columns, velocities = self.layout[servo.joint]
+                pose, twist = robot_q[columns], robot_dq[velocities]
+                if not np.isclose(np.linalg.norm(pose[3:]), 1, atol=1e-5):
+                    raise ValueError(f"Non-unit quaternion for {servo.joint}")
+                q[world, list(servo.q_ids)] = pose[[0, 1, 2, 4, 5, 6, 3]]
+                # Newton's free-joint velocity: COM linear velocity and angular velocity, both in the world.
+                angular_w = quat_rotate_xyzw(pose[[4, 5, 6, 3]], twist[3:])
+                offset = quat_rotate_xyzw(pose[[4, 5, 6, 3]], self.body_com[servo.body_id])
+                dq[world, list(servo.dof_ids)] = np.r_[twist[:3] + np.cross(angular_w, offset), angular_w]
             for body, name in self.observed_bodies.items():
                 value = finite_array(frame["bodies"][name], (13,), name)
                 if not np.isclose(np.linalg.norm(value[3:7]), 1, atol=1e-5):
@@ -296,12 +324,22 @@ class Controller:
             self.action.process(wp.array(raw.ravel(), dtype=wp.float32, device=self.device),
                                 self.timestep, self.state)
         targets = self.action.joint_target.numpy().reshape(self.count, -1)[:, self.dof_ids]
-        if not np.isfinite(observation).all() or not np.isfinite(targets).all():
+        processed = self.action.processed_target.numpy().reshape(self.count, -1)
+        if not np.isfinite(observation).all() or not np.isfinite(targets).all() or not np.isfinite(processed).all():
             raise ValueError("Non-finite policy observation or target")
-        commands = {identity: {"tick": tick, "joint_targets": dict(zip(self.names, targets[world].tolist()))}
-                    for world, identity, tick in active}
+        commands = {}
+        for world, identity, tick in active:
+            joint_targets = dict(zip(self.names, targets[world].tolist()))
+            joint_targets.update(self.idle_fingers)
+            for servo in self.servos:
+                if servo.idle:
+                    joint_targets[servo.joint] = list(IDLE_WRIST_POSE)
+                else:  # the task hand's target wrist pose, xyz and wxyz
+                    start = self.processed_starts[servo.side]
+                    joint_targets[servo.joint] = processed[world, start:start + 7].tolist()
+            commands[identity] = {"tick": tick, "joint_targets": joint_targets}
         diagnostics = {"observation": observation.tolist(), "raw_action": raw.tolist(),
-                       "processed_action": self.action.processed_target.numpy().reshape(self.count, -1).tolist()}
+                       "processed_action": processed.tolist()}
         return {"type": "step", "commands": commands}, diagnostics
 
     def infer(self, observation):

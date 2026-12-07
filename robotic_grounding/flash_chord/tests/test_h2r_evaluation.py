@@ -33,6 +33,7 @@ def controller():
     message["episodes"] = message["episodes"][:1]  # the parity loop below drives one environment
     # Deliberately differ from model/actuator order; the wire is name based.
     message["joint_names"].reverse()
+    message["joint_units"].reverse()
     return Controller(checkpoint, binding.parent, message)
 
 
@@ -47,8 +48,18 @@ def native_frame(controller, env, tick):
     offset = Rotation.from_quat(body[:, 3:]).apply(c.model.body_com.numpy())
     velocity[:, :3] -= np.cross(velocity[:, 3:], offset)
     names = c.hello["joint_names"]
-    q = dict(zip(c.names, state.joint_q.numpy()[c.q_ids]))
-    dq = dict(zip(c.names, state.joint_qd.numpy()[c.dof_ids]))
+    joint_q, joint_qd = state.joint_q.numpy(), state.joint_qd.numpy()
+    q = {name: [float(joint_q[i])] for name, i in zip(c.names, c.q_ids)}
+    dq = {name: [float(joint_qd[i])] for name, i in zip(c.names, c.dof_ids)}
+    for servo in c.servos:
+        # A free wrist on the wire: [x, y, z, qw, qx, qy, qz], and MuJoCo's free-joint velocity (world velocity
+        # of the origin, body-frame angular velocity) instead of Newton's COM and world angular velocity.
+        pose = joint_q[list(servo.q_ids)]
+        rotation = Rotation.from_quat(pose[3:])
+        linear, angular = joint_qd[list(servo.dof_ids)][:3], joint_qd[list(servo.dof_ids)][3:]
+        q[servo.joint] = pose[[0, 1, 2, 6, 3, 4, 5]].tolist()
+        origin = linear - np.cross(angular, rotation.apply(c.model.body_com.numpy()[servo.body_id]))
+        dq[servo.joint] = np.r_[origin, rotation.inv().apply(angular)].tolist()
     records = []
     if tick:
         count = int(env.contacts.rigid_contact_count.numpy()[0])
@@ -73,7 +84,7 @@ def native_frame(controller, env, tick):
             record["point1_local"], record["point2_local"] = record["point2_local"], record["point1_local"]
             record["force_on_body2_world"] = (-np.asarray(record["force_on_body2_world"])).tolist()
     return {"episode_id": c.ids[0], "done": False, "tick": tick, "time_s": tick * c.hello["dt_s"],
-            "robot_q": [float(q[n]) for n in names], "robot_dq": [float(dq[n]) for n in names],
+            "robot_q": [x for n in names for x in q[n]], "robot_dq": [x for n in names for x in dq[n]],
             "bodies": {name: np.r_[body[i, [0, 1, 2, 6, 3, 4, 5]], velocity[i]].tolist()
                        for i, name in c.observed_bodies.items()},
             "contacts": {"solve_tick": tick - 1 if tick else None, "records": records}}
@@ -88,6 +99,8 @@ def test_h2r_state_observation_actor_and_control_parity(controller):
     # Deployment runs to the benchmark endpoint even after a tracking failure.
     for name in ("wrist_position", "wrist_orientation", "object_position", "object_orientation"):
         cfg.termination[name].enabled = False
+    # Nor does a joint pushed past its limit: the reference's frame 0 may start in penetration.
+    cfg.state_validity.joint_position_limit_mode = "ignore"
     cfg.voc_scale = 0
     cfg.voc.max_force = cfg.voc.max_torque = 0
     cfg.reset.voc_decay_steps = 0

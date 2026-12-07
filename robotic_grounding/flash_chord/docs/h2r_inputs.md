@@ -28,17 +28,18 @@ task 由 [h2r_io/](../src/flash_chord/h2r/h2r_io/) 读取。该目录是 h2r_ben
 | 内容 | 来源 | 方法侧处理 |
 | --- | --- | --- |
 | 参与手 | `task.hand_sides`，机器人包只含这些手 | 准备、参考、动作、观测、接触和奖励只覆盖参与手；单手任务的策略维度相应减半。配置中的手列表保持原生顺序，加载 binding 时按参与手筛选 |
-| 机器人 | `robot.name`、`robot.hands` 与 `semantics.json` | 腕关节、手指关节和腕 body 取自 semantics；不按关节数量判断。原生 IK、手部碰撞 link 和腕解码只有 Sharpa Wave 实现，其他 `robot.name` 明确拒绝 |
+| 机器人 | `robot.name`、`robot.hands` 与 `semantics.json` | `vw_free_sharpa_wave`：机器人包总含两只手，每只手的腕是自由关节（单位 `pose_wxyz`，控制 `pose`），由 semantics 的 `pose_servos` 驱动，掌即腕 body。腕关节、手指关节、腕 body 和伺服增益取自 semantics；不按关节数量判断。原生 IK 和手部碰撞 link 只有 Sharpa Wave 实现，其他 `robot.name` 明确拒绝 |
+| 不参与的手 | 机器人有而 `task.hand_sides` 没有的手 | 停放在世界位姿 `(0, 0, 3)`、单位姿态（`IDLE_WRIST_POSE`），手指取 0 并裁到限位；参考中保持不变，部署时其腕目标恒为该位姿、手指目标恒为参考值。它不进入策略、观测和奖励 |
 | 交互物体 | `task.demo.objects` | 任意数量的物体；每个物体有一个自由根、任意数量的部件和铰链。每个物体对应一个原生 `ObjectAssetSpec`／`ObjectBinding`，铰链按物体及其关节的顺序占参考的 articulation 列 |
 | 物体关节 | 封存场景的轴、限位、刚度、`springref`、阻尼、摩擦 | 随 MJCF 导入并逐项核对；原生虚拟物体控制对每个铰链附加同一辅助驱动（`kp=50, kd=2, effort_limit=50`，上游关节物体默认值），其强度随 VOC 缩放，VOC=0 时为零 |
-| 静态环境 | `task.demo.environment`：桌面、额外盒状支撑、固定 mesh | 全部保留原世界位姿，合并到一个固定于 world 的 `support` body（原生场景只绑定一个支撑组件）；不进入观测、奖励或接触特征 |
+| 静态环境 | `task.demo.environment`：桌面、额外盒状支撑、固定 mesh | 全部保留原世界位姿，合并到一个固定于 world 的 `support` body（原生场景只绑定一个支撑组件）；平面（v0.1 场景的地面）仍是 world 几何体，放在 `support` 之后（Newton 只把平面挂在 world 上），同属支撑组件。不进入观测、奖励或接触特征 |
 
 已在真实数据上走通的结构（2026-11-15，各 2,048,000 步的短训练）：单个刚体（HOT3D）、两个刚体（OakInk2、TACO 的工具与目标）、带铰链的双部件物体（ARCTIC）、带铰链的工具加刚体及两个固定 mesh、仅右手（OakInk2 夹子）。走通指准备、短训练、导出和 MuJoCo `sim` 共同评估链路可运行，不代表任务成功；其中 TACO 一例在默认穿透阈值下以 `initial_collision` 结束，见[训练初始化与部署初始化](#训练初始化与部署初始化)。带额外盒状支撑的 HOT3D task 只走到准备与训练场景的建立和核对。
 
 **原生限制（明确拒绝，不做回退）**：
 
 - 交互物体的根固定在 world 上：原生 reset 与虚拟物体控制都作用在自由根的 7 个坐标上。
-- `robot.name` 不是 `sharpa_wave`。
+- `robot.name` 不是 `vw_free_sharpa_wave`，或腕不是由位姿控制的自由关节。
 - 数据集没有列出的 IK 缩放（见[数据集缩放](#数据集缩放)）。
 
 ## IK
@@ -47,15 +48,15 @@ task 由 [h2r_io/](../src/flash_chord/h2r/h2r_io/) 读取。该目录是 h2r_ben
 
 | 项 | 上游 | 本适配 |
 | --- | --- | --- |
-| 掌的参数化 | free-flyer，解出掌位姿后再换算到机器人的腕 | task 机器人的六个腕关节（XYZ 平移、roll／pitch／yaw）直接作为 QP 变量，解就是具名关节参考 |
+| 掌的参数化 | free-flyer，解出掌位姿后再换算到机器人的腕 | IK 模型把 task 机器人的自由腕换成串联链：沿世界轴的三个平移（起点为腕 carriage 在模型中的位置），再绕 X、Y、Z 转动（R = Rx Ry Rz）。链坐标与手指一起作为 QP 变量；解出后以 FK 读回的掌位姿作为自由腕的世界位姿。链只参数化 IK，不进入物理模型 |
 | 帧间项 | 无，仅以上一帧的解为初值 | 对全部关节加 posture task（`ik_joint_damping = 0.03`），目标为上一帧的解 |
-| 首帧初值 | MANO 腕系（ARCTIC 另带固定偏置），手指为零 | 掌 frame task 自身的目标换算成腕关节（取 `|pitch| ≤ π/2` 的分支），手指取限位中点 |
+| 首帧初值 | MANO 腕系（ARCTIC 另带固定偏置），手指为零 | 掌 frame task 自身的目标换算成链坐标（取 `|pitch| ≤ π/2` 的分支），手指取限位中点 |
 
-腕的三个转动关节在求解时不带限位。转动关节能到达任意角度，±6.2 rad 的范围只约束路径可以绕多远；限位若留在 QP 内，绕到限位的关节会停在那里，掌不再跟随目标。求解后把每个关节的整条路径平移最少的整圈数，使其落入关节范围；绕转超出范围时明确报错。腕平移与手指关节的限位仍在 QP 内。
+链的三个转动坐标在求解时不带限位：自由腕没有转动限位，限位若留在 QP 内，绕到限位的坐标会停在那里，掌不再跟随目标。输出的腕四元数逐帧取与上一帧同号。准备时以 Pinocchio、IK 链模型和 task 机器人（自由腕设为链的位姿）三者的 FK 互相核对。手指关节的限位仍在 QP 内。
 
 上游求解器只增加一个默认为空的 `extra_tasks` 参数（`robotic_grounding/retarget/hand_kinematics.py`），原有调用的行为不变。物体与静态环境不进入 IK，与上游相同。
 
-在 suite `261123-1025-h2r-v1-mj4` 的 50 个任务（89 只手）上与此前 free-flyer 的参考对照（同一份 `features.npz`）：各 frame task 的误差持平（指尖平均 11.0 → 11.1 mm，掌姿态平均 4.0° → 4.0°）；手指关节单帧跳变超过 0.5 rad 的帧由 745 个降到 11 个，腕转动关节由 74 个降到 12 个；每帧平均迭代数由 44 降到 14。这只核对了运动学参考，这份参考尚未用于训练。
+在 suite `261123-1025-h2r-v1-mj4` 的 50 个任务（89 只手）上与此前 free-flyer 的参考对照（同一份 `features.npz`）：各 frame task 的误差持平（指尖平均 11.0 → 11.1 mm，掌姿态平均 4.0° → 4.0°）；手指关节单帧跳变超过 0.5 rad 的帧由 745 个降到 11 个，腕转动关节由 74 个降到 12 个；每帧平均迭代数由 44 降到 14。这只核对了运动学参考，这份参考尚未用于训练。上表结果来自此前带铰链腕关节链的机器人（v4）；v5 的 IK 链与其相同，在已核对的 v0.1 任务上手指参考与 v4 一致到 2e-6 rad、掌姿态相同，掌位置只差 v0.1 场景整体的平移。
 
 ### 数据集缩放
 
@@ -173,18 +174,18 @@ H2R 配方启用 `reset.skip_first_frame_settling=true`：先按原生规则采�
 | --- | --- |
 | `task/` | task 的独立副本（`h2r_io.export_task`，`task_id` 不变），含 `demo/`、`robot/`、装配后的 `scene.xml`；不回写源目录 |
 | `assets/robot.xml` | task 的机器人，显式写出 position actuator 的实际增益 |
-| `assets/ik_<side>.xml` | task 机器人去掉另一只手后的单手模型，保留腕关节链，供 IK 使用 |
-| `assets/scene.xml` | demo 场景：交互物体原样保留，静态环境合并到最后一个 `support` body |
+| `assets/ik_<side>.xml` | task 机器人去掉另一只手后的单手模型，自由腕换成 IK 用的串联链 |
+| `assets/scene.xml` | demo 场景：交互物体原样保留，静态环境合并到 `support` body，平面留作其后的 world 几何体 |
 | `features.npz` | 原生 MANO 关节坐标系和实际计算的接触标签 |
 | `processed.parquet` | 原生手位姿、手指、robot frames 和对象参考（只含参与手的列） |
-| `robot_reference.npz` | 按机器人关节名称排列的参考坐标 |
+| `robot_reference.npz` | 机器人 q 布局（`h2r_io.joint_layout`）的参考坐标：自由腕占 7 列（xyz、wxyz），不参与的手为停放位姿 |
 | `checks/mano.json`、`checks/ik.json` | 人手几何核对、实际采样数、FK 和逐帧 IK 误差／迭代数 |
 | `preparation_timing.jsonl` | 各准备阶段的墙钟与状态；诊断记录，不进入 binding 的 `files`，不影响 prepared 身份 |
-| `h2r_binding.json` | 格式 `flashchord-h2r-v4`：`task_id`、`demo_id`、`robot_id`、数据集、参与手、时长、方法设置（含 IK 配方）及方法产物 hash |
+| `h2r_binding.json` | 格式 `flashchord-h2r-v5`：`task_id`、`demo_id`、`robot_id`、数据集、参与手、时长、方法设置（含 IK 配方）及方法产物 hash |
 
 `task/` 由自身的 `task_id` 封存，每次加载时经 `h2r_io` 校验 task、demo、robot 的全部文件；binding 的 `files` 覆盖其余方法产物。所有运行资源均在准备目录内，XML 和 Parquet 使用相对资源路径；移动整个目录后可以重新加载。修改任何文件都会被拒绝。
 
-`flashchord-h2r-v3` 的准备目录文件布局相同，参考来自此前的 free-flyer IK；它们及其 checkpoint 仍可加载，重新准备则生成 v4。更早的格式（`flashchord-h2r-v1`，绑定 human／robot bundle）的准备目录以及引用它的 checkpoint 不被读取，加载时报 `Unsupported FlashCHORD preparation ...: prepare again from a task directory`。旧 checkpoint 与结果全部作废，须从 task 目录重新准备和训练。
+v5 对应 suite v0.1 的 `vw_free_sharpa_wave`（自由腕、总含两只手）。此前的格式（v4 及更早，针对带铰链腕关节的旧机器人或 human／robot bundle）的准备目录以及引用它们的 checkpoint 不被读取，加载时报 `Unsupported FlashCHORD preparation ...: prepare again from a task directory`。旧 checkpoint 与结果全部作废，须从 task 目录重新准备和训练。
 
 调用链为 `h2r.prepare`（特征）与 `h2r.ik` → 原生 `read_mano.MANO`／`contact_utils`／`SharpaHandKinematics` → `h2r.reference` → `h2r.scene`／`H2rSharpaHands` → 原生环境与训练。方法专用代码集中在 [h2r/](../src/flash_chord/h2r/)，原生 loader、scene、sim 和 action 只增加局部入口。
 
@@ -192,7 +193,8 @@ H2R 配方启用 `reset.skip_first_frame_settling=true`：先按原生规则采�
 
 - 保留 task 的 world 坐标、米、弧度、`wxyz` 和所有参考帧。
 - IK 使用任务机器人的腕关节链、手指几何与限位，保留原生任务权重、求解器与 task-site 方向；tip-site 位置来自任务机器人的 fingertip。准备时以非零多轴姿态比较 Pinocchio／MuJoCo FK（含腕关节），逐帧以任务机器人的 FK 读回掌位姿，运行时比较 Newton 掌位姿与插值参考，并在参考采样时刻核对 DP、tip；中间时刻由插值腕／手指的 FK 生成，保持原生 Sharpa 绑定语义。
-- 原生动作依旧计算 `q_target = q_ref * quat_rpy(residual)`，`processed_target` 仍为世界掌位姿。最后才转换为 `Rx(roll) Ry(pitch) Rz(yaw)` 与相对零位的 XYZ 平移；按当前真实关节状态选择连续分支，处理 ±π 和 gimbal lock。每只参与手的动作为 6 个腕残差加手指残差（Sharpa：28 维，双手 56 维），processed pose 每手多 1 维。此路径只提交位置目标，不额外施加原生 ball 腕 PD 力矩。腕旋转关节须为 ±6.2 rad 限位，否则在加载时拒绝。
+- 原生动作依旧计算 `q_target = q_ref * quat_rpy(residual)`，`processed_target` 每手为世界掌位姿（xyz、wxyz）加手指目标；掌即自由腕的 body，位姿直接是腕目标。每只参与手的动作为 6 个腕残差加手指残差（Sharpa：28 维，双手 56 维）。
+- 腕由机器人的位姿伺服驱动（[action.py](../src/flash_chord/h2r/action.py)），与评估中 UniSim 的 floating-root servo 同一控制律：每个物理子步，世界系力 `kp_t (p* − p) − kd_t v_origin`，体坐标力矩 `kp_r axis_angle(q⁻¹ q*)`（最短弧）`− kd_r ω_body`，增益取自 `pose_servos`，无限幅；折算为质心处的世界 wrench 写入 `body_f`，由 Newton 传给 MuJoCo 的 `xfrc_applied`。手指仍为位置目标。不参与的手以同一伺服保持停放位姿，手指保持参考值。
 - 物体直接导入 MJCF；`ObjectAssetSpec.urdf_path` 沿用原生字段名，在 H2R 专用 scene 中指向 `assets/scene.xml`。不回退同名数据集资产、不再分解碰撞网格、不添加无限地面。保留固定连杆以便逐 body 核对惯量和 frame。
 - 机器人、物体、材料和 solver 参数以 task 为准，覆盖原生场景默认值。训练／方法内诊断的控制与积分时钟由 H2R experiment 决定（默认 20／100 Hz），与 task 的名义步长和评估步长无关；通用 `sim`／`scene.contact_friction` 默认值不覆盖 task。VOC、随机 reset 和训练课程仍为方法训练机制，不能用于共同评估。
 
@@ -208,7 +210,11 @@ H2R 配方设置 `sim.njmax=1024`，为每个 world 分配约束容量。solver 
 
 `tests/test_h2r_physics.py` 让方法模型与 task 模型（同为 MJWarp、同一训练步长）从同一状态、以同一目标推进四个控制步，同时推进一份起点移动几个 float32 刻度（机器人关节 2e-7、物体位置 2e-8–6e-8 m）的 task 模型作为舍入参照。方法模型相对 task 模型的偏差（机器人关节与速度、物体位置与姿态）不得超过舍入参照偏差的 3 倍，也不低于固定下限（关节 2e-5、速度 2e-3、物体 1e-5）：手指合拢或轻物体夹在夹子之间的起点会自行放大舍入，固定的小界限对它们不成立。在 ARCTIC 铰接盒上，修正前盒子姿态偏差 5.8e-3 rad（与迁移前的代码在同一输入上相同），舍入参照不到 1e-6；修正后位置 2.4e-7 m、姿态 2.9e-7 rad，接触点数逐子步一致。ARCTIC、OakInk2 双物体、TACO、OakInk2 夹子四个检查任务的两种情形都通过。
 
-已知例外：HOT3D `P0001_a9d6c83d_seg017` 在物体位于参考位姿时，有两个瓶子与桌面的接触（穿透约 0.5–0.6 mm）只在 task 模型的 MuJoCo-Warp 推进中出现，瓶子姿态因此相差 1.1e-3 rad，而舍入参照只有 2e-6 rad。这不是 CPU 与 MuJoCo-Warp 之间的数值差异：同一个 task 模型在 CPU MuJoCo 与 MuJoCo-Warp 中，瓶子姿态在该子步一致到 7e-7 rad，接触数相同；用普通 MuJoCo-Warp 推进 Newton 生成的模型则同样缺少这两个接触，所以差异来自 Newton 生成的模型。几何、凸包与多边形、包围体、候选几何体对、容量、几何体顺序、质量与惯量、`invweight0` 和求解器设置都已核对一致，具体字段尚未查明（Newton 不保留编译用的 `MjSpec`）。这一差异不累积：瓶子姿态差在该子步约 1.4e-3 rad，0.2 s 内衰减到 3e-5 rad。修正前的代码在该任务上同样失败。物体抬起的情形下，手指合拢的起点使舍入参照的机器人偏差达到 2.5e-3 rad，方法模型（8e-5 rad）在其内。
+suite v0.1 的五个检查任务（各数据集一个）中，ARCTIC 与 TACO 两种情形都通过；HOT3D、DexterHand 和 OakInk2 在接触情形下超界，物体抬起的情形都通过。超界的三个任务首帧都有穿透：IK 不考虑碰撞，HOT3D 的无名指与小指互相穿透 3.4 mm，DexterHand 的手指之间穿透达 12 mm、手掌插入方块 6 mm；OakInk2 的 demo 初始状态里两个物体互相穿透 3 mm。穿透的恢复把两种模型之间唯一的差别——元素顺序——放大了：方法模型先导入机器人、静态环境合并在最后的 `support` 上，task 场景先列物体。把 task 场景在内存中改成方法的顺序后，HOT3D 与 DexterHand 都在舍入参照之内。OakInk2 不随顺序变化：被穿透的物体姿态差在第一个控制步达到 4.3e-5 rad，此后衰减（三个控制步后 1.6e-6 rad），位置差小于 1e-6 m，接触数逐步相同，属于下面 HOT3D 例外的同类瞬态。
+
+`test_immediate_training_reset_matches_deployment_state_and_clock`、`test_rollout_errors_use_recorded_state_timestamp` 和部署一致性检查只核对时钟、记录和数值通路，在关闭关节越界终止与跟踪阈值终止的环境中运行：TACO 的首帧 IK 让小指与拇指插入桌面 2.1–2.4 cm、DexterHand 的手指互相穿透，接触力在第一个控制步就把小指 CMC 推出 50% 裕度的限位，训练配方下这样的 episode 立即终止。
+
+此前的已知例外：HOT3D `P0001_a9d6c83d_seg017` 在物体位于参考位姿时，有两个瓶子与桌面的接触（穿透约 0.5–0.6 mm）只在 task 模型的 MuJoCo-Warp 推进中出现，瓶子姿态因此相差 1.1e-3 rad，而舍入参照只有 2e-6 rad。这不是 CPU 与 MuJoCo-Warp 之间的数值差异：同一个 task 模型在 CPU MuJoCo 与 MuJoCo-Warp 中，瓶子姿态在该子步一致到 7e-7 rad，接触数相同；用普通 MuJoCo-Warp 推进 Newton 生成的模型则同样缺少这两个接触，所以差异来自 Newton 生成的模型。几何、凸包与多边形、包围体、候选几何体对、容量、几何体顺序、质量与惯量、`invweight0` 和求解器设置都已核对一致，具体字段尚未查明（Newton 不保留编译用的 `MjSpec`）。这一差异不累积：瓶子姿态差在该子步约 1.4e-3 rad，0.2 s 内衰减到 3e-5 rad。修正前的代码在该任务上同样失败。物体抬起的情形下，手指合拢的起点使舍入参照的机器人偏差达到 2.5e-3 rad，方法模型（8e-5 rad）在其内。
 
 原生 capsule 的尺寸按 MuJoCo 语义核对半径与中心线半长；Newton 在 `geom_size[2]` 写入的冗余半径不参与 capsule 几何，校验不将该填充值当作物理差异。
 
@@ -217,10 +223,10 @@ H2R 配方设置 `sim.njmax=1024`，为每个 world 分配约束容量。solver 
 ## 本地检查
 
 ```bash
-"$FLASH_PY" -m pytest -q tests/test_h2r_inputs.py tests/test_h2r_geometry.py tests/test_h2r_wrist.py
+"$FLASH_PY" -m pytest -q tests/test_h2r_inputs.py tests/test_h2r_geometry.py tests/test_h2r_pose_servo.py
 ```
 
-以上检查不需要数据或 GPU：`tests/h2r_synthetic.py` 用加载器的封存函数生成小型 task（单刚体、双刚体、铰接盒、仅右手的铰接工具加额外支撑与固定 mesh），覆盖结构绑定、静态环境位姿、原生限制的拒绝、数据集配方、binding 身份以及旧格式和被改动文件的拒绝。
+以上检查不需要数据或 GPU：`tests/h2r_synthetic.py` 用加载器的封存函数生成小型 task（单刚体、双刚体、铰接盒、仅右手的铰接工具加额外支撑与固定 mesh），覆盖结构绑定、静态环境位姿、原生限制的拒绝、数据集配方、binding 身份以及旧格式和被改动文件的拒绝；`test_h2r_pose_servo.py` 在 CPU 上将位姿伺服的 Warp 内核与 NumPy 参考实现（`tests/h2r_servo.py`）对照。
 
 其余检查需要真实的准备产物，未设置环境变量时显式 skip：
 
@@ -234,7 +240,7 @@ FLASHCHORD_H2R_HELLO=/path/to/controller-output/controller.json \
   "$FLASH_PY" -m pytest -q -s tests/test_h2r_evaluation.py
 ```
 
-`tests/test_h2r_integration.py` 覆盖原生 processed action／正则化一致性、任务机器人 FK、零额外腕力矩和短物理 rollout。`tests/test_h2r_physics.py` 以 task 装配后的 `scene.xml` 为对照（不从方法模型生成期望值），覆盖实际 GPU 参数的故障注入，以及相同首帧、关节目标及训练步长下的短 MJWarp 物理对照（自由下落与接触两种情形；仅内存中的对照模型使用训练步长，不修改封存任务）。`tests/test_h2r_evaluation.py` 使用 H2R 适配 GPU 环境的连续真实状态与接触，显式转换质心／原点速度，并打乱关节顺序、交换接触两侧，比较观测、actor、历史与最终控制；`FLASHCHORD_H2R_HELLO` 可以是 hello 消息，也可以是评估客户端写出的 `controller.json`。这些检查对任意结构和参与手的 task 适用。
+`tests/test_h2r_integration.py` 覆盖原生 processed action／正则化一致性、任务机器人 FK、腕只由位姿伺服的 body wrench 驱动（不写关节力）和短物理 rollout。`tests/test_h2r_physics.py` 以 task 装配后的 `scene.xml` 为对照（不从方法模型生成期望值），覆盖实际 GPU 参数的故障注入，以及相同首帧、关节目标及训练步长下的短 MJWarp 物理对照（自由下落与接触两种情形；仅内存中的对照模型使用训练步长，不修改封存任务）。`tests/test_h2r_evaluation.py` 使用 H2R 适配 GPU 环境的连续真实状态与接触，显式转换质心／原点速度，并打乱关节顺序、交换接触两侧，比较观测、actor、历史与最终控制；`FLASHCHORD_H2R_HELLO` 可以是 hello 消息，也可以是评估客户端写出的 `controller.json`。这些检查对任意结构和参与手的 task 适用。
 
 ## 共同物理评估部署
 
@@ -251,13 +257,14 @@ Bench 用同一个 task 启动 evaluator（`h2r-bench evaluate-server task=...`�
 - 核对 `hello.protocol`，并以 `hello.task_id` 等于 binding 的 `task_id` 确认 evaluator 运行的就是准备时的 task；不再逐项比较物体、观测等内容。
 - `start` 由 `start_request` 组装：`binding = {demo_id, robot_id, method="flashchord", controller}`，`controller` 以 bench 读取的字段名 `checkpoint`、`sha256` 记录 checkpoint 路径与 hash；`requirements` 声明方法读取的全部 body、`contacts=true` 和 `control_dt_s`（checkpoint 的训练控制周期，默认 1/20 s）。
 - 每周期的物理 tick 数由 `control_ticks(hello, control_dt_s)` 得出；周期不是 `hello["dt_s"]` 的整数倍时在本地报错。产物中只保存以秒为单位的周期。
-- 每个 episode 提交一次首帧具名机器人初态；终态不再产生动作。
+- 每个 episode 提交一次首帧具名机器人初态（自由腕为 `[x, y, z, qw, qx, qy, qz]`）；终态不再产生动作。
+- `robot_q`／`robot_dq` 按 `h2r_io.joint_layout` 解析：自由腕占 7 个 q 列和 6 个 v 列（MuJoCo 自由关节速度：原点的世界线速度、体坐标角速度），客户端换算为 Newton 的质心世界线速度与世界角速度。每周期为参与手提交 `processed_target` 中的腕位姿，为不参与的手提交停放位姿与参考手指。
 
 `h2r/controller.py` 复用原生 `PolicyObservation`、`ContactTracker`、FlashSAC actor loader 与 `H2rHandPoseAction`。它只建立方法几何与数值 buffer，不创建 solver、VOC、reward 或自动 reset 环境；反馈全部来自 evaluator。checkpoint 的 metadata 引用训练所用的 prepared 路径，该路径必须可读且与部署 prepared 的 binding 完全一致；不能给 checkpoint 换参考。
 
 接触使用 `h2r-body-contacts-v1`：最后求解时刻的 body-local 两侧表面点、具名两侧 body，以及作用在第二侧的世界系力。方法恢复原生 shape→link 映射，使用当前真实 body pose 和原生内核进行聚合；零力不等于没有接触。方法只聚合手—交互物体的接触：对方不是方法模型中 body 的记录（world 上的桌面与支撑、固定 mesh）被忽略。首帧接触特征置零沿用原生规则，后续缺失接触会报错。Bench 的 body 原点速度须先加上 `ω × R(body_com)`，恢复 Newton FK 的质心速度，再送入训练时的原生观测内核。
 
-策略与原生观测／动作 buffer 保留 CUDA 运算和 checkpoint 的计算 dtype。入口在 JAX 初始化前设置 `--xla_gpu_deterministic_ops=true --xla_gpu_autotune_level=0`，每次 actor 推理固定为一个 episode，避免独立进程 autotuning 或评估批量改变浮点计算路径；冲突的 XLA 设置明确拒绝。`--device` 默认 `cuda:0`，物理 evaluator 的 MuJoCo CPU 与方法的 CUDA 推理是独立选择。EMA、原生残差旋转组合、历史及连续腕分支均保留；不附加目标机械限位裁剪。当前入口要求零 delay、无 arm integral、无额外方法速度限制的 H2R 配方。
+策略与原生观测／动作 buffer 保留 CUDA 运算和 checkpoint 的计算 dtype。入口在 JAX 初始化前设置 `--xla_gpu_deterministic_ops=true --xla_gpu_autotune_level=0`，每次 actor 推理固定为一个 episode，避免独立进程 autotuning 或评估批量改变浮点计算路径；冲突的 XLA 设置明确拒绝。`--device` 默认 `cuda:0`，物理 evaluator 的 MuJoCo CPU 与方法的 CUDA 推理是独立选择。EMA、原生残差旋转组合与历史均保留；不附加目标机械限位裁剪。当前入口要求零 delay、无 arm integral、无额外方法速度限制的 H2R 配方。
 
 控制器输出目录保存 start 中上报的 binding、控制周期、配置、XLA flags、hello、观测／动作／目标及耗时；成绩与 physical rollout 由 bench 记录。此入口不保证任务成功。
 

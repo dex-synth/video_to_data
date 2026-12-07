@@ -15,12 +15,13 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .ik import ik, ik_settings
-from .inputs import TIMING, load_input, read_json, seal_prepared, sha256, write_json
+from .inputs import IDLE_WRIST_POSE, TIMING, load_input, read_json, seal_prepared, sha256, write_json
 
 # The method's own feature settings; the sealed binding records them with the IK recipe (ik.py).
 METHOD = {
     "contact_threshold_m": 0.01,
     "requested_surface_samples_per_part": 4096,
+    "idle_wrist_pose": list(IDLE_WRIST_POSE),
 }
 # Bench's MANO16 + five tips -> the native wrist/finger-chain order.
 NATIVE_JOINT_ORDER = [0, 13, 14, 15, 16, 1, 2, 3, 17, 4, 5, 6, 18, 10, 11, 12, 19, 7, 8, 9, 20]

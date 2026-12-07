@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The native Sharpa frame-task IK over the task's own wrist joints; imported in the IK environment only."""
+"""The native Sharpa frame-task IK over a serial wrist joint chain; imported in the IK environment only."""
 
 import numpy as np
 import pinocchio as pin
@@ -14,13 +14,13 @@ WRIST_HINGES = slice(3, WRIST_JOINTS)
 class WristChainSharpaKinematics(SharpaHandKinematics):
     """Native frame tasks, weights and solve loop on a fixed-base hand that keeps its wrist joint chain.
 
-    The native solver moves a free-flying palm, and its orientation has to be converted to the robot's
-    wrist hinges afterwards. Here the wrist joints are coordinates of the QP, and a posture task damps
-    every joint toward the configuration each solve starts from, so the joint path is continuous.
+    The native solver moves a free-flying palm. Here the palm hangs on three slides and three hinges
+    (assets.WRIST_CHAIN) that are coordinates of the QP, and a posture task damps every joint toward the
+    configuration each solve starts from, so the joint path is continuous. The caller reads the palm pose
+    of each solution as the robot's free wrist pose (ik.py).
 
-    The wrist hinges are solved without their limits: a hinge reaches every angle, so its range only
-    bounds how far the path may wind, and a hinge held at a limit could no longer follow the palm. The
-    caller shifts the solved path by whole turns into the range (ik.py).
+    The wrist hinges are solved without their limits: a hinge reaches every angle, and a hinge held at a
+    limit could no longer follow the palm.
     """
 
     def __init__(self, *args, joint_damping, **kwargs):

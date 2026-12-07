@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Keep native hand-pose residuals, then decode the common serial wrist targets."""
+"""Keep native hand-pose residuals; drive each free wrist toward its world pose with the robot's pose servo."""
 
 from dataclasses import dataclass
 
@@ -7,73 +7,95 @@ import numpy as np
 import warp as wp
 
 from flash_chord.runtime.actions.hand_pose import ActionBuffers, ActionConfig, ResidualHandPoseAction
-from flash_chord.runtime.control import ScalarPositionTargets
-from flash_chord.runtime.delay import TargetDelayBuffer
+
+from .inputs import IDLE_WRIST_POSE
 
 
 @wp.func
-def near_angle(angle: float, previous: float):
-    result = angle + 2.0 * wp.pi * wp.round((previous - angle) / (2.0 * wp.pi))
-    if result > 6.2:
-        result -= 2.0 * wp.pi
-    if result < -6.2:
-        result += 2.0 * wp.pi
-    return result
+def quat_wxyz_to_xyzw(w: float, x: float, y: float, z: float):
+    return wp.quat(x, y, z, w)
+
+
+@wp.func
+def rotation_vector(q: wp.quat):
+    """Axis times angle of a unit xyzw quaternion with w >= 0 (unisim.utils.math.np_quat_to_axis_angle)."""
+    xyz = wp.vec3(q[0], q[1], q[2])
+    angle = 2.0 * wp.atan2(wp.length(xyz), q[3])
+    scale = 0.5 - angle * angle / 48.0  # sin(angle / 2) / angle near zero
+    if wp.abs(angle) >= 1.0e-6:
+        scale = wp.sin(0.5 * angle) / angle
+    return xyz / scale
 
 
 @wp.kernel
-def decode_wrist(
+def pose_servo_wrench(
+    body_q: wp.array(dtype=wp.transform),
+    body_qd: wp.array(dtype=wp.spatial_vector),
+    body_com: wp.array(dtype=wp.vec3),
     processed: wp.array(dtype=wp.float32),
-    q: wp.array(dtype=wp.float32),
+    body_ids: wp.array(dtype=wp.int32),
     processed_starts: wp.array(dtype=wp.int32),
-    q_ids: wp.array(dtype=wp.int32),
-    pos_ids: wp.array(dtype=wp.int32),
-    ori_ids: wp.array(dtype=wp.int32),
-    base_pos: wp.array(dtype=wp.vec3),
+    idle_pose: wp.array(dtype=wp.float32),
+    gains: wp.array(dtype=wp.vec4),
+    bodies_per_world: int,
     processed_dim: int,
-    q_per_world: int,
-    dofs_per_world: int,
-    target: wp.array(dtype=wp.float32),
+    body_f: wp.array(dtype=wp.spatial_vector),
 ):
+    """UniSim's floating-root servo (unisim.floating_root_servo.FloatingRootServo.evaluate), one substep.
+
+    Force at the body origin, world frame: kp_t (p* - p) - kd_t v_origin. Torque in the body frame:
+    kp_r axis_angle(q^-1 q*) on the shortest arc - kd_r w_body. Applied as the equivalent world wrench at
+    the COM, which Newton passes to MuJoCo's xfrc_applied. No force or torque limit.
+    """
     world, hand = wp.tid()
-    p = world * processed_dim + processed_starts[hand]
-    quat = wp.normalize(wp.quat(processed[p + 4], processed[p + 5], processed[p + 6], processed[p + 3]))
-    r = wp.quat_to_matrix(quat)
-    previous = wp.vec3(
-        q[world * q_per_world + q_ids[hand * 6 + 3]],
-        q[world * q_per_world + q_ids[hand * 6 + 4]],
-        q[world * q_per_world + q_ids[hand * 6 + 5]],
-    )
-    b = wp.atan2(r[0, 2], wp.sqrt(r[0, 0] * r[0, 0] + r[0, 1] * r[0, 1]))
-    a = wp.atan2(-r[1, 2], r[2, 2])
-    c = wp.atan2(-r[0, 1], r[0, 0])
-    if wp.sqrt(r[0, 0] * r[0, 0] + r[0, 1] * r[0, 1]) < 1.0e-6:
-        a = previous[0]
-        c = wp.atan2(r[1, 0], r[1, 1]) - wp.sign(b) * a
-    first = wp.vec3(near_angle(a, previous[0]), near_angle(b, previous[1]), near_angle(c, previous[2]))
-    second = wp.vec3(
-        near_angle(a + wp.pi, previous[0]), near_angle(wp.pi - b, previous[1]), near_angle(c + wp.pi, previous[2])
-    )
-    cost1 = wp.length_sq(first - previous)
-    cost2 = wp.length_sq(second - previous)
-    for axis in range(3):
-        if wp.abs(first[axis]) > 6.2:
-            cost1 += 1.0e6
-        if wp.abs(second[axis]) > 6.2:
-            cost2 += 1.0e6
-    angles = first
-    if cost2 < cost1:
-        angles = second
-    for axis in range(3):
-        target[world * dofs_per_world + pos_ids[hand * 3 + axis]] = processed[p + axis] - base_pos[hand][axis]
-        target[world * dofs_per_world + ori_ids[hand * 3 + axis]] = angles[axis]
+    body = world * bodies_per_world + body_ids[hand]
+    start = processed_starts[hand]
+    if start >= 0:
+        p = world * processed_dim + start
+        target_p = wp.vec3(processed[p], processed[p + 1], processed[p + 2])
+        target_q = quat_wxyz_to_xyzw(processed[p + 3], processed[p + 4], processed[p + 5], processed[p + 6])
+    else:
+        target_p = wp.vec3(idle_pose[7 * hand], idle_pose[7 * hand + 1], idle_pose[7 * hand + 2])
+        target_q = quat_wxyz_to_xyzw(idle_pose[7 * hand + 3], idle_pose[7 * hand + 4], idle_pose[7 * hand + 5],
+                                     idle_pose[7 * hand + 6])
+    target_q = wp.normalize(target_q)
+    pose = body_q[body]
+    position = wp.transform_get_translation(pose)
+    rotation = wp.normalize(wp.transform_get_rotation(pose))
+    com_offset_w = wp.quat_rotate(rotation, body_com[body_ids[hand]])
+    twist = body_qd[body]  # COM linear velocity and angular velocity, both in the world frame
+    angular_w = wp.spatial_bottom(twist)
+    origin_velocity = wp.spatial_top(twist) - wp.cross(angular_w, com_offset_w)
+    angular_b = wp.quat_rotate_inv(rotation, angular_w)
+    k = gains[hand]
+    force = k[0] * (target_p - position) - k[1] * origin_velocity
+    relative = wp.mul(wp.quat_inverse(rotation), target_q)
+    if relative[3] < 0.0:
+        relative = wp.quat(-relative[0], -relative[1], -relative[2], -relative[3])
+    torque_b = k[2] * rotation_vector(relative) - k[3] * angular_b
+    torque_w = wp.quat_rotate(rotation, torque_b) + wp.cross(-com_offset_w, force)
+    body_f[body] = wp.spatial_vector(force, torque_w)
 
 
-class PositionController(ScalarPositionTargets):
-    """Position targets only: the solver provides the common servo at each substep."""
-
-    def apply_wrist_effort(self, state, control, targets):
-        pass
+@wp.kernel
+def write_finger_targets(
+    joint_target: wp.array(dtype=wp.float32),
+    dof_ids: wp.array(dtype=wp.int32),
+    q_ids: wp.array(dtype=wp.int32),
+    idle_q_ids: wp.array(dtype=wp.int32),
+    idle_targets: wp.array(dtype=wp.float32),
+    dofs_per_world: int,
+    coords_per_world: int,
+    control_target_q: wp.array(dtype=wp.float32),
+):
+    """Finger position targets in Newton's coordinate layout: the policy's (by DOF) for the task's hands,
+    the fixed ones for an idle hand."""
+    world, joint = wp.tid()
+    if joint < dof_ids.shape[0]:
+        control_target_q[world * coords_per_world + q_ids[joint]] = joint_target[world * dofs_per_world + dof_ids[joint]]
+    else:
+        idle = joint - dof_ids.shape[0]
+        control_target_q[world * coords_per_world + idle_q_ids[idle]] = idle_targets[idle]
 
 
 @dataclass(frozen=True)
@@ -84,84 +106,99 @@ class H2rActionConfig(ActionConfig):
 
 @dataclass
 class H2rHandPoseAction(ResidualHandPoseAction):
-    wrist_q_ids: wp.array | None = None
-    base_pos: wp.array | None = None
-    q_per_world: int = 0
+    """The native residual on each task hand's world wrist pose and fingers.
+
+    `processed_target` holds, per task hand, the target wrist pose (xyz, wxyz) and finger positions. The
+    wrist is driven by the robot's pose servo at every substep; the fingers by their position servos.
+    """
+
+    servo_body_ids: wp.array | None = None
+    servo_processed_starts: wp.array | None = None
+    servo_idle_pose: wp.array | None = None
+    servo_gains: wp.array | None = None
+    finger_dof_ids: wp.array | None = None
+    finger_q_ids: wp.array | None = None
+    idle_finger_q_ids: wp.array | None = None
+    idle_finger_targets: wp.array | None = None
+    idle_finger_count: int = 0
+    bodies_per_world: int = 0
+    coords_per_world: int = 0
+    body_com: wp.array | None = None
 
     @classmethod
     def build(cls, scene, config=None, device=None):
         config = config or H2rActionConfig()
-        sides = tuple(side for side in ("right", "left") if side in scene.layout.sides)  # native order
-        dofs = scene.model.joint_dof_count // scene.world_count
-        mappings = {s: scene.layout.hand(s).arm_dof_ids for s in sides}
-        buffers = ActionBuffers.build(
-            scene.layout,
-            scene.robot_reference,
-            scene.world_count,
-            config,
-            sides=sides,
-            num_joint_dof=dofs,
-            device=device,
-            wrist_dof_ids=mappings,
-        )
-        delay = None
         if config.delay.max_steps > 0:
-            delay = TargetDelayBuffer.build(
-                world_count=scene.world_count,
-                num_joint_dof=dofs,
-                delayed_dof_ids=tuple(scene.layout.scalar_joints.dof_ids),
-                config=config.delay,
-                device=device,
-            )
-        # The analytic decoding assumes world-aligned XYZ slides followed by intrinsic XYZ hinges;
-        # preparation checks that chain against FK at random poses, here its zero pose is checked.
-        import newton
-
-        state = scene.model.state()
-        zero_values = scene.model.joint_q.numpy().reshape(scene.world_count, -1)
-        zero_values[:, : scene.layout.num_joint_q] = 0
-        zero = wp.array(zero_values.reshape(-1), dtype=wp.float32, device=device)
-        newton.eval_fk(scene.model, zero, scene.model.joint_qd, state)
-        body_q = state.body_q.numpy()
-        bases = []
-        for side in sides:
-            frame = scene.layout.hand(side).palm_frame
-            transform = wp.transform_multiply(
-                wp.transform(*body_q[frame.body_id]),
-                wp.transform(wp.vec3(*frame.body_to_frame_pos), wp.quat(*frame.body_to_frame_quat_xyzw)),
-            )
-            bases.append(list(transform.p))
-            np.testing.assert_allclose(transform.q, [0, 0, 0, 1], atol=1e-6)
-        return cls(
+            raise ValueError("The H2R controller has no action delay")
+        servos = getattr(scene.model, "h2r_wrist_servos", None)
+        if not servos:
+            raise ValueError("The H2R action needs the robot's wrist servos (flash_chord.h2r.scene)")
+        sides = tuple(side for side in ("right", "left") if side in scene.layout.sides)  # native order
+        world_count = scene.world_count
+        dofs = scene.model.joint_dof_count // world_count
+        buffers = ActionBuffers.build(
+            scene.layout, scene.robot_reference, world_count, config, sides=sides, num_joint_dof=dofs,
+            device=device)
+        starts = dict(zip(sides, buffers.layout.hand_processed_starts, strict=True))
+        # The task's finger targets come from the policy (`joint_target`, by DOF); an idle hand's fingers
+        # stay at their reference, which preparation holds constant.
+        finger_dofs = [d for side in sides for d in scene.layout.hand(side).finger_dof_ids]
+        finger_qs = [q for side in sides for q in scene.layout.hand(side).finger_q_ids]
+        scalar = scene.layout.scalar_joints
+        idle = [q for q in scalar.q_ids if q not in set(finger_qs)]
+        reference_q = scene.robot_reference.joint_q[0]
+        idle_pose = np.tile(np.asarray(IDLE_WRIST_POSE, dtype=np.float32), (len(servos), 1))
+        for index, servo in enumerate(servos):
+            if servo.idle:
+                q = reference_q[list(servo.q_ids)]
+                np.testing.assert_allclose(q, np.asarray(IDLE_WRIST_POSE)[[0, 1, 2, 4, 5, 6, 3]], atol=1e-6)
+        i32 = lambda values: wp.array(values, dtype=wp.int32, device=device)
+        bodies_per_world = scene.model.body_count // world_count
+        action = cls(
             buffers=buffers,
-            wrist=PositionController.from_layout(scene.layout, scene.model, scene.world_count, device),
-            delay=delay,
-            wrist_q_ids=wp.array(
-                [i for s in sides for i in scene.layout.hand(s).arm_q_ids], dtype=wp.int32, device=device
-            ),
-            base_pos=wp.array(bases, dtype=wp.vec3, device=device),
-            q_per_world=scene.model.joint_coord_count // scene.world_count,
+            wrist=None,
+            servo_body_ids=i32([servo.body_id for servo in servos]),
+            servo_processed_starts=i32([-1 if servo.idle else starts[servo.side] for servo in servos]),
+            servo_idle_pose=wp.array(idle_pose.reshape(-1), dtype=wp.float32, device=device),
+            servo_gains=wp.array([(s.kp_translation, s.kd_translation, s.kp_rotation, s.kd_rotation)
+                                  for s in servos], dtype=wp.vec4, device=device),
+            finger_dof_ids=i32(finger_dofs),
+            finger_q_ids=i32(finger_qs),
+            idle_finger_q_ids=i32(idle or [0]),
+            idle_finger_targets=wp.array([float(reference_q[q]) for q in idle] or [0.0], dtype=wp.float32,
+                                         device=device),
+            idle_finger_count=len(idle),
+            bodies_per_world=bodies_per_world,
+            coords_per_world=scene.model.joint_coord_count // world_count,
+            body_com=wp.array(scene.model.body_com.numpy()[:bodies_per_world], dtype=wp.vec3, device=device),
         )
+        return action
 
     def process(self, action, timestep, state=None):
-        if state is None:
-            raise ValueError("Common wrist decoding needs current coordinates to select a continuous branch")
         self.buffers.process(action, timestep, state)
+
+    def prepare_control(self, control):
         layout = self.buffers.layout
         wp.launch(
-            decode_wrist,
-            dim=(self.buffers.world_count, layout.num_hands),
-            inputs=[
-                self.processed_target,
-                state.joint_q,
-                self.buffers.hand_processed_starts,
-                self.wrist_q_ids,
-                self.buffers.wrist_pos_dof_ids,
-                self.buffers.wrist_ori_dof_ids,
-                self.base_pos,
-                layout.processed_dim,
-                self.q_per_world,
-                layout.num_joint_dof,
-            ],
-            outputs=[self.joint_target],
+            write_finger_targets,
+            dim=(self.buffers.world_count, len(self.finger_dof_ids) + self.idle_finger_count),
+            inputs=[self.joint_target, self.finger_dof_ids, self.finger_q_ids, self.idle_finger_q_ids,
+                    self.idle_finger_targets, layout.num_joint_dof, self.coords_per_world],
+            outputs=[control.joint_target_q],
+            device=self.joint_target.device,
         )
+
+    def apply_control(self, state, control):
+        layout = self.buffers.layout
+        wp.launch(
+            pose_servo_wrench,
+            dim=(self.buffers.world_count, len(self.servo_body_ids)),
+            inputs=[state.body_q, state.body_qd, self.body_com, self.processed_target, self.servo_body_ids,
+                    self.servo_processed_starts, self.servo_idle_pose, self.servo_gains, self.bodies_per_world,
+                    layout.processed_dim],
+            outputs=[state.body_f],
+            device=self.joint_target.device,
+        )
+
+    def reset(self, reset_mask):
+        self.buffers.reset(reset_mask)

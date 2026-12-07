@@ -13,7 +13,7 @@ import numpy as np
 import warp as wp
 
 from . import method_rollout as native
-from .controller import initial_robot
+from .controller import finger_joints, initial_robot
 from .inputs import BINDING, sha256
 
 WORLDS = 64
@@ -68,7 +68,9 @@ def run_trials(env, reference, criteria, actor, policy, key, scales):
     return pose, np.asarray(success), worst
 
 
-def penetration_check(task, joint_names):
+def penetration_check(task, start, joint_names):
+    """The deepest robot contact of the task scene at frame zero, with `start` (named, a wrist as its world
+    pose) and the given finger positions."""
     model = mujoco.MjModel.from_xml_path(str(task.scene_xml))
     data = mujoco.MjData(model)
     for name, pose in task.initial_object_state["object_roots"].items():
@@ -76,12 +78,18 @@ def penetration_check(task, joint_names):
         data.qpos[offset:offset + 7] = pose
     for name, value in task.initial_object_state["object_joints"].items():
         data.qpos[model.joint(task.object_binding["joints"][name]).qposadr[0]] = value
+    for name, value in start.items():
+        offset = model.joint(name).qposadr[0]
+        data.qpos[offset:offset + np.size(value)] = value
     indices = [int(model.joint(name).qposadr[0]) for name in joint_names]
+    carriages = {model.body(servo["body"]).id for servo in task.robot.semantics["pose_servos"].values()}
+    robot = np.isin(model.body_rootid[model.geom_bodyid], list(carriages))
 
     def depth(pose):
         data.qpos[indices] = pose
         mujoco.mj_forward(model, data)
-        return max(0., -min((float(c.dist) for c in data.contact), default=0.))
+        dists = [float(c.dist) for c in data.contact[:data.ncon] if robot[c.geom1] or robot[c.geom2]]
+        return max(0., -min(dists, default=0.))
 
     return depth
 
@@ -99,7 +107,7 @@ def select(checkpoint, prepared, max_penetration_m, seed):
     env.reset()
     env.capture_step()
     names = env.scene.layout.scalar_joints.names
-    depth = penetration_check(reference.task, names)
+    depth = penetration_check(reference.task, initial_robot(prepared), names)
     upper = env.reset_policy.config.reset_finger_openness
     # Equal-width grid on the training interval [0, upper), including its midpoint.
     scales = np.arange(CANDIDATES, dtype=np.float32) * (upper / CANDIDATES)
@@ -126,7 +134,7 @@ def select(checkpoint, prepared, max_penetration_m, seed):
         status = "least_penetration"
     # Preserve the original (double precision) wrist pose in the independent client.
     proposed = initial_robot(prepared)
-    fingers = {name for hand in reference.task.robot.semantics["hands"].values() for name in hand["finger_joints"]}
+    fingers = finger_joints(reference.task.robot.semantics)
     proposed.update({name: float(q) for name, q in zip(names, poses[index], strict=True) if name in fingers})
     if sha256(checkpoint) != checkpoint_hash or sha256(prepared / BINDING) != binding_hash:
         raise RuntimeError("Checkpoint or preparation changed during selection")

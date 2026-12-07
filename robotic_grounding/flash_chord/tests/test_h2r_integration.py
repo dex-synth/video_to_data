@@ -151,11 +151,11 @@ def test_native_action_semantics_common_fk_and_physical_rollout(binding):
             config.action,
             sides=layout.sides,
             num_joint_dof=scene.model.joint_dof_count // 2,
-            wrist_dof_ids={hand.side: hand.arm_dof_ids for hand in scene.layout.hands},
         )
         common = mujoco.MjModel.from_xml_path(str(binding.parent / "task/robot/robot.xml"))
         state = mujoco.MjData(common)
         robot_q = [int(common.joint(name).qposadr[0]) for name in scene.layout.scalar_joints.names]
+        servos = {servo.side: servo for servo in scene.model.h2r_wrist_servos}
         rng = np.random.default_rng(7)
         # Exercise the native EMA, normalized residual mapping and regularization
         # over successive calls, then verify the decoded targets by COMMON FK.
@@ -169,15 +169,24 @@ def test_native_action_semantics_common_fk_and_physical_rollout(binding):
             targets = env.action.joint_target.numpy().reshape(2, -1)
             for world in range(2):
                 state.qpos[robot_q] = targets[world, list(scene.layout.scalar_joints.dof_ids)]
+                for side, offset in zip(layout.sides, layout.hand_processed_starts, strict=True):
+                    # The free wrist at its target pose: the palm is its body frame.
+                    free = int(common.joint(servos[side].joint).qposadr[0])
+                    state.qpos[free:free + 7] = processed[world, offset : offset + 7]
                 mujoco.mj_forward(common, state)
                 for side, offset in zip(layout.sides, layout.hand_processed_starts, strict=True):
                     palm = state.body(scene.layout.hand(side).palm_frame.name)
                     np.testing.assert_allclose(palm.xpos, processed[world, offset : offset + 3], atol=2e-6, rtol=0)
                     assert abs(np.dot(palm.xquat, processed[world, offset + 3 : offset + 7])) > 1 - 2e-6
             env.control.joint_f.zero_()
+            env.state_0.body_f.zero_()
             env.action.prepare_control(env.control)
             env.action.apply_control(env.state_0, env.control)
+            # The wrists are driven by their pose servos' wrenches, never by joint forces.
             np.testing.assert_array_equal(env.control.joint_f.numpy(), 0)
+            wrenches = env.state_0.body_f.numpy().reshape(2, -1, 6)
+            for servo in servos.values():  # an idle hand rests at its parked target
+                assert np.abs(wrenches[:, servo.body_id]).sum(axis=1).all() != servo.idle
         env.reset()
         zero = wp.zeros(2 * layout.action_dim, dtype=wp.float32)
         for _ in range(8):

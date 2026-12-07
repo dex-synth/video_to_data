@@ -84,15 +84,15 @@ def test_native_limits_fail_explicitly(tmp_path):
         load_input(write_task(tmp_path / "robot", robot="other_hand"))
     with pytest.raises(ValueError, match="need a free root"):
         load_input(write_task(tmp_path / "fixed", fixed_root=True))
-    with pytest.raises(ValueError, match="wrist decoder requires"):
-        load_input(write_task(tmp_path / "wrist", wrist_limit=3.14))
+    with pytest.raises(ValueError, match="needs a free left wrist commanded by its pose"):
+        load_input(write_task(tmp_path / "wrist", wrist_units="rad"))
 
 
 def test_dataset_recipes_are_listed_without_a_default():
     names = ("arctic", "oakink2", "hot3d", "taco", "dexterhand")
     assert {name: ik_settings(name)["mano_to_robot_scale"] for name in names} == {
         "arctic": 1.0, "oakink2": 1.2, "hot3d": 1.2, "taco": 1.2, "dexterhand": 1.2}
-    assert {ik_settings(name)["ik_wrist"] for name in names} == {"task_joint_chain"}
+    assert {ik_settings(name)["ik_wrist"] for name in names} == {"serial_xyz_rpy_chain"}
     assert {ik_settings(name)["ik_joint_damping"] for name in names} == {0.03}
     with pytest.raises(ValueError, match="No Sharpa IK recipe for dataset 'grab'"):
         ik_settings("grab")
@@ -107,9 +107,10 @@ def test_binding_identifies_the_task_and_rejects_other_inputs(tmp_path):
     write_json(binding_path, {**binding, "format": "flashchord-h2r-v2"})
     with pytest.raises(ValueError, match="Unsupported FlashCHORD preparation 'flashchord-h2r-v2'.*prepare again"):
         load_prepared(binding_path)
-    # A v3 preparation holds the same files, with references from the free-flying palm IK.
-    write_json(binding_path, {**binding, "format": "flashchord-h2r-v3"})
-    load_prepared(binding_path)
+    # A v4 preparation targets the former robot with hinged wrists.
+    write_json(binding_path, {**binding, "format": "flashchord-h2r-v4"})
+    with pytest.raises(ValueError, match="Unsupported FlashCHORD preparation 'flashchord-h2r-v4'"):
+        load_prepared(binding_path)
     write_json(binding_path, {**binding, "task_id": "0" * 64})
     with pytest.raises(ValueError, match="different task"):
         load_prepared(binding_path)

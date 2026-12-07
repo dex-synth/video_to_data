@@ -34,8 +34,11 @@ def build_h2r_scene(reference, embodiment, world_count, collision):
     object_shapes = ShapeSpan(robot_shapes.stop, support.shapes.start)
     objects = [bind_object(builder, reference, obj, asset, object_shapes)
                for obj, asset in zip(task.demo.objects.values(), reference.object_assets(), strict=True)]
-    return finalize_scene(builder, reference, layout, robot_reference, robot_shapes,
-                          object_shapes, support, objects, settings, world_count, collision)
+    scene = finalize_scene(builder, reference, layout, robot_reference, robot_shapes,
+                           object_shapes, support, objects, settings, world_count, collision)
+    # The robot is imported first, so its body and joint indices are the same in every world.
+    scene.model.h2r_wrist_servos = embodiment.servos
+    return scene
 
 
 def body_shapes(builder, bodies, label):
@@ -47,14 +50,16 @@ def body_shapes(builder, bodies, label):
 
 
 def bind_support(builder):
-    """The static environment: the last body, fixed to the world without coordinates."""
+    """The static environment: the last body, fixed to the world without coordinates, then world planes."""
     body = capture_body_ids(builder, (SUPPORT_BODY,))[SUPPORT_BODY]
     joint = builder.joint_child.index(body)
     shapes = body_shapes(builder, {body}, SUPPORT_BODY)
-    if (body != builder.body_count - 1 or shapes.stop != builder.shape_count
+    planes = range(shapes.stop, builder.shape_count)
+    if (body != builder.body_count - 1
+            or any(builder.shape_body[s] != -1 or builder.shape_type[s] != newton.GeoType.PLANE for s in planes)
             or builder.joint_type[joint] != newton.JointType.FIXED or builder.joint_parent[joint] != -1):
-        raise ValueError("The static environment must be imported last as one world-fixed body")
-    return SupportBinding(body, shapes)
+        raise ValueError("The static environment must be imported last as one world-fixed body and world planes")
+    return SupportBinding(body, ShapeSpan(shapes.start, builder.shape_count))
 
 
 def bind_object(builder, reference, obj, asset, object_shapes):

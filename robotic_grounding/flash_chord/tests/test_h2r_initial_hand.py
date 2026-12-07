@@ -7,6 +7,8 @@ import pytest
 from flash_chord.h2r.controller import deployment_start
 from flash_chord.h2r.inputs import sha256
 
+WRIST = [0.2, 0.1, 0.9, 1.0, 0.0, 0.0, 0.0]  # x, y, z, qw, qx, qy, qz
+
 
 def test_saved_start_identity_and_reference_override(tmp_path):
     checkpoint = tmp_path / "policy_10.safetensors"
@@ -14,19 +16,21 @@ def test_saved_start_identity_and_reference_override(tmp_path):
     prepared = tmp_path / "prepared"
     robot = prepared / "task" / "robot"
     robot.mkdir(parents=True)
-    (robot / "semantics.json").write_text(json.dumps({"hands": {"left": {"finger_joints": ["finger"]}}}))
+    (robot / "semantics.json").write_text(json.dumps({
+        "joint_names": ["wrist", "finger"], "joint_units": ["pose_wxyz", "rad"],
+        "hands": {"left": {"arm": {"joints": ["wrist"]}, "fingers": {"joints": ["finger"]}}}}))
     binding = prepared / "h2r_binding.json"
     binding.write_text(json.dumps({"task_id": "t"}))
-    np.savez(prepared / "robot_reference.npz", joint_names=["wrist", "finger"], joint_q=[[0.2, 1.0]])
+    np.savez(prepared / "robot_reference.npz", joint_names=["wrist", "finger"], joint_q=[WRIST + [1.0]])
     with pytest.raises(FileNotFoundError, match="select_initial_hand"):
         deployment_start(checkpoint, prepared)
     original, info = deployment_start(checkpoint, prepared, "reference")
     assert deployment_start(checkpoint, prepared, "auto") == (original, info)
-    assert original == {"wrist": 0.2, "finger": 1.0}
+    assert original == {"wrist": WRIST, "finger": 1.0}
 
     saved = {"format": "flashchord-initial-hand-v1", "status": "verified", "task_id": "t",
              "checkpoint_sha256": sha256(checkpoint), "binding_sha256": sha256(binding),
-             "initial_robot": {"finger": 0.35, "wrist": 0.2}}
+             "initial_robot": {"finger": 0.35, "wrist": WRIST}}
     path = checkpoint.with_suffix(".initial_hand.json")
     path.write_text(json.dumps(saved))
     pose, identified = deployment_start(checkpoint, prepared)
@@ -40,7 +44,7 @@ def test_saved_start_identity_and_reference_override(tmp_path):
         assert deployment_start(checkpoint, prepared)[0] == saved["initial_robot"]
     for change, error in (({"checkpoint_sha256": "x"}, "does not match"),
                           ({"binding_sha256": "x"}, "does not match"),
-                          ({"initial_robot": {"wrist": 0.4, "finger": 0.35}}, "changes the wrist"),
+                          ({"initial_robot": {"wrist": [0.4, *WRIST[1:]], "finger": 0.35}}, "changes the wrist"),
                           ({"status": "no_verified_candidate"}, "No verified initial hand")):
         path.write_text(json.dumps({**saved, **change}))
         with pytest.raises(ValueError, match=error):

@@ -58,8 +58,23 @@ def robot_xml(robot, destination):
     return root
 
 
-def ik_xml(robot, side, wrist_body, state, destination):
-    """One hand on its wrist joint chain, for the IK: the task robot without its other hand."""
+# The IK's serial wrist chain in place of a free wrist joint: three slides along the world axes from the
+# wrist body's position in the model, then hinges about X, Y and Z, so that R = Rx Ry Rz.
+WRIST_CHAIN = (("x", "slide", "1 0 0"), ("y", "slide", "0 1 0"), ("z", "slide", "0 0 1"),
+               ("roll", "hinge", "1 0 0"), ("pitch", "hinge", "0 1 0"), ("yaw", "hinge", "0 0 1"))
+WRIST_CHAIN_RANGE = {"slide": "-5 5", "hinge": "-6.2 6.2"}  # IK coordinates only; ik_solver frees the hinges
+
+
+def wrist_chain_names(side):
+    return [f"{side}_{axis}_joint" for axis, _, _ in WRIST_CHAIN]
+
+
+def ik_xml(robot, side, carriage, wrist_joint, wrist_body, state, destination):
+    """One hand for the IK: the task robot without its other hand, its free wrist replaced by a joint chain.
+
+    The chain only parameterizes the IK (ik.py converts its solution to the wrist pose); it is not part
+    of the robot that is simulated.
+    """
     from robotic_grounding.retarget import SHARPA_WAVE_XMLS_DIR
 
     ik = copy.deepcopy(robot)
@@ -76,16 +91,38 @@ def ik_xml(robot, side, wrist_body, state, destination):
     for tag in ("contact", "actuator", "keyframe"):
         for node in ik.findall(tag):
             ik.remove(node)
+    body = world.find(f"body[@name='{carriage}']")
+    if body is None:
+        raise ValueError(f"The {side} wrist carriage {carriage} must be a world body")
+    joint = body.find(f"joint[@name='{wrist_joint}']")
+    if joint is None or joint.get("type") != "free":
+        raise ValueError(f"{wrist_joint} is not the free joint of {carriage}")
+    if not np.allclose(vector(body, "quat", "1 0 0 0"), [1, 0, 0, 0]):
+        raise ValueError(f"The {side} wrist carriage must start world-aligned")
+    body.remove(joint)
+    outer = chain = ET.Element("body", name=f"{side}_wrist_chain_1", pos=body.get("pos", "0 0 0"))
+    for index, (name, (axis, kind, direction)) in enumerate(zip(wrist_chain_names(side), WRIST_CHAIN)):
+        if index:
+            inner = ET.SubElement(chain, "body", name=f"{side}_wrist_chain_{index + 1}")
+            chain = inner
+        ET.SubElement(chain, "inertial", pos="0 0 0", mass="1e-06", diaginertia="2e-12 2e-12 2e-12")
+        ET.SubElement(chain, "joint", name=name, type=kind, axis=direction, limited="true",
+                      range=WRIST_CHAIN_RANGE[kind])
+    body.set("pos", "0 0 0")
+    world.remove(body)
+    chain.append(body)
+    world.insert(0, outer)
     # Pinocchio reads defaults in document order. MuJoCo accepts either order.
     defaults = ik.find("default")
-    ik.remove(defaults)
-    ik.insert(1, defaults)
+    if defaults is not None:
+        ik.remove(defaults)
+        ik.insert(1, defaults)
     # These sites define the native IK objectives, not physical bodies. Keep
     # their native orientations; place tips on the COMMON fingertip markers.
     template = SHARPA_WAVE_XMLS_DIR / f"{side}_sharpawave.xml"
-    for body in ET.parse(template).findall(".//body"):
-        target = ik.find(f".//body[@name='{body.attrib['name']}']")
-        for site in body.findall("site"):
+    for template_body in ET.parse(template).findall(".//body"):
+        target = ik.find(f".//body[@name='{template_body.attrib['name']}']")
+        for site in template_body.findall("site"):
             target.append(copy.deepcopy(site))
     for digit in DIGITS:
         distal = state.body(f"{side}_{digit}_DP")
@@ -100,17 +137,21 @@ def scene_xml(demo, destination):
 
     Interaction objects keep their bodies, joints and inertias. The table, extra box supports and
     fixed meshes keep their world placement; one body holds them because the native scene binds
-    exactly one support component.
+    exactly one support component. A plane (the floor) stays a world geom, after that body: Newton
+    attaches planes only to the world. The support component owns both (scene.bind_support).
     """
     scene = portable_xml(demo.scene_xml, destination)
     world = scene.find("worldbody")
     roots = {obj.root_body for obj in demo.objects.values()}
     support = ET.Element("body", name=SUPPORT_BODY)
+    planes = []
     for node in list(world):
         if node.tag == "body" and node.get("name") in roots:
             continue
         world.remove(node)
-        if node.tag == "geom":
+        if node.tag == "geom" and node.get("type") == "plane":
+            planes.append(node)
+        elif node.tag == "geom":
             support.append(node)
         elif node.tag == "body" and all(child.tag == "geom" for child in node):
             # A fixed body: express its geoms in the world frame.
@@ -124,7 +165,8 @@ def scene_xml(demo, destination):
         else:
             raise ValueError(f"Unsupported static scene element: {node.tag} {node.get('name')}")
     world.append(support)
-    static = {geom.get("name") for geom in support}
+    world.extend(planes)
+    static = {geom.get("name") for geom in [*support, *planes]}
     declared = {name for entry in demo.environment.values() for name in entry["collision_geoms"]}
     if not declared <= static:
         raise ValueError(f"Environment geometry is missing from the scene: {sorted(declared - static)}")
@@ -144,8 +186,10 @@ def prepare_assets(task, output):
     robot = robot_xml(task.robot, output / "robot.xml")
     state = mujoco.MjData(model := mujoco.MjModel.from_xml_path(str(output / "robot.xml")))
     mujoco.mj_forward(model, state)
-    # IK solves each hand over its own wrist joints, on the exact common hand subtree.
+    # IK solves each hand over a serial wrist chain, on the exact common hand subtree.
     for side in task.hand_sides:
-        wrist_body = task.robot.semantics["hands"][side]["wrist_body"]
-        ik_xml(robot, side, wrist_body, state, output / f"ik_{side}.xml")
+        hand = task.robot.semantics["hands"][side]
+        wrist_joint = hand["arm"]["joints"][0]
+        carriage = task.robot.semantics["pose_servos"][wrist_joint]["body"]
+        ik_xml(robot, side, carriage, wrist_joint, hand["wrist_body"], state, output / f"ik_{side}.xml")
     scene_xml(task.demo, output / "scene.xml")

@@ -14,6 +14,7 @@ import argparse
 from dataclasses import fields, replace
 from pathlib import Path
 
+from h2r_io import joint_layout
 from h2r_io.method_rollout import state_names, write_method_rollout
 import jax.numpy as jnp
 import mujoco_warp
@@ -159,6 +160,16 @@ def run(env, reference, policy, actor, key):
     return joint_q, rollout, np.array(terminated)
 
 
+def robot_columns(scene, names):
+    """Newton's coordinate of every column of the robot's q layout (h2r_io.joint_layout): a scalar joint's
+    coordinate, and a free wrist's position and quaternion, reordered from xyzw to wxyz."""
+    scalar = scene.layout.scalar_joints
+    columns = {name: [q] for name, q in zip(scalar.names, scalar.q_ids)}
+    for servo in scene.model.h2r_wrist_servos:
+        columns[servo.joint] = [servo.q_ids[i] for i in (0, 1, 2, 6, 3, 4, 5)]
+    return [q for name in names for q in columns[name]]
+
+
 def native_outcome(rollout, criteria, world, frames):
     """FlashCHORD's reference-tracking outcome of one world over its first `frames` control samples."""
     completion = replace(rollout.completion, **{
@@ -192,14 +203,15 @@ def export(checkpoint, prepared, output, worlds=WORLDS, *, initial_hand="selecte
     joint_q, rollout, terminated = run(env, reference, policy, actor, key)
     sim, task = env.config.sim, reference.task
     physics_dt, names = 1 / sim.physics_fps, state_names(task)
-    scalar = env.scene.layout.scalar_joints
-    robot = [scalar.q_ids[scalar.names.index(name)] for name in names["joint_names"]]
+    robot = robot_columns(env.scene, names["joint_names"])
+    poses = [slice(q.start + 3, q.stop) for q, _ in joint_layout(task.robot.semantics).values() if q.stop - q.start == 7]
     roots = {obj.name: obj.root.free_q_ids for obj in env.scene.objects}
     joints = sorted((joint for obj in env.scene.objects for joint in obj.articulations),
                     key=lambda joint: joint.reference_id)  # the reference columns follow the task's joints
     if len(joints) != len(names["object_joints"]):
         raise ValueError("The scene's object joints differ from the task")
-    if not np.allclose(joint_q[0][:, robot], [proposed[name] for name in names["joint_names"]], rtol=0, atol=1e-6):
+    start = np.concatenate([np.ravel(proposed[name]) for name in names["joint_names"]])
+    if not np.allclose(joint_q[0][:, robot], start, rtol=0, atol=1e-6):
         raise RuntimeError("The rollout did not start from the robot pose proposed to the evaluation")
     episodes = []
     for world in range(worlds):
@@ -216,9 +228,12 @@ def export(checkpoint, prepared, output, worlds=WORLDS, *, initial_hand="selecte
         reasons = ["terminated by the training environment (invalid state or joint limit)"] * ended + [
             f"{name} tracking beyond the training termination threshold" for name in causes]
         state = joint_q[:count, world]
+        robot_q = state[:, robot].astype(np.float64)
+        for quaternion in poses:  # float32 states, renormalized
+            robot_q[:, quaternion] /= np.linalg.norm(robot_q[:, quaternion], axis=1, keepdims=True)
         states = {
             "time_s": np.arange(count) * physics_dt,
-            "robot_q": state[:, robot],
+            "robot_q": robot_q,
             # Newton stores xyzw; the package holds wxyz.
             "object_root_poses": np.stack([state[:, [ids[i] for i in (0, 1, 2, 6, 3, 4, 5)]]
                                            for ids in (roots[name] for name in names["object_roots"])], axis=1),

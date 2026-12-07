@@ -45,7 +45,9 @@ def test_method_rollout_is_every_physics_step_of_the_checkpoint_from_the_evaluat
         time, verdict = states["time_s"], entry["verdict"]
         np.testing.assert_allclose(time, np.arange(len(time)) * physics_dt, atol=1e-12, rtol=0)
         # The first state is the evaluation initial state, in the simulator's single precision.
-        np.testing.assert_allclose(states["robot_q"][0], [proposed[name] for name in manifest["joint_names"]],
+        # The robot's q layout: a free wrist as its world pose [x, y, z, qw, qx, qy, qz].
+        np.testing.assert_allclose(states["robot_q"][0],
+                                   np.concatenate([np.ravel(proposed[name]) for name in manifest["joint_names"]]),
                                    atol=1e-6, rtol=0)
         np.testing.assert_allclose(states["object_root_poses"][0],
                                    [start["object_roots"][name] for name in manifest["object_roots"]],

@@ -108,11 +108,14 @@ CONTACT_FIELDS = ("friction", "solref", "solimp", "condim", "margin", "gap", "pr
 def validate_geometry(actual, expected, robot_bodies):
     """Check collision hulls, contact parameters, placement and every effective collision pair.
 
-    `actual` holds its colliding geoms as robot, then interaction objects, then the static
-    environment on the support body; the task's geoms are paired in that order.
+    `actual` holds its colliding geoms as world planes (Newton writes world geoms first), robot,
+    interaction objects, then the static environment on the support body; the task's geoms are paired
+    in that order.
     """
 
     def group(geom):
+        if expected.geom_type[geom] == mujoco.mjtGeom.mjGEOM_PLANE:
+            return -1
         body = expected.geom_bodyid[geom]
         if expected.body(body).name in robot_bodies:
             return 0
@@ -130,8 +133,10 @@ def validate_geometry(actual, expected, robot_bodies):
         poses.append(data)
     for ag, g in enumerate(order):
         label = expected.geom(g).name or f"geom {g}"
-        static = group(g) == 2
+        static = group(g) in (-1, 2)
         body = support if static else named_id(actual, "body", expected.body(expected.geom_bodyid[g]).name)
+        if expected.geom_type[g] == mujoco.mjtGeom.mjGEOM_PLANE:
+            body = 0  # a plane stays a world geom (assets.scene_xml)
         close(actual.geom_bodyid[ag], body, label + ".body")
         close(actual.geom_type[ag], expected.geom_type[g], label + ".type")
         if static:
@@ -145,7 +150,8 @@ def validate_geometry(actual, expected, robot_bodies):
             close(positions[0], positions[1], label + (".world_pos" if static else ".pos"))
             close(rotations[0], rotations[1], label + (".world_orientation" if static else ".orientation"))
             size_count = 2 if expected.geom_type[g] == mujoco.mjtGeom.mjGEOM_CAPSULE else 3
-            close(actual.geom_size[ag, :size_count], expected.geom_size[g, :size_count], label + ".size")
+            if expected.geom_type[g] != mujoco.mjtGeom.mjGEOM_PLANE:  # a plane's size is only its rendering
+                close(actual.geom_size[ag, :size_count], expected.geom_size[g, :size_count], label + ".size")
         for field in CONTACT_FIELDS:
             close(getattr(actual, "geom_" + field)[ag], getattr(expected, "geom_" + field)[g], f"{label}.{field}")
         if expected.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH:
@@ -170,6 +176,11 @@ def validate_geometry(actual, expected, robot_bodies):
             close(np.abs(vertices - task_vertices).max(), 0, label + ".collision_hull_polygon_vertices_m")
     for i, g in enumerate(order):
         for j in range(i):
+            if group(g) in (-1, 2) and group(order[j]) in (-1, 2):
+                # Two static geoms: Newton exports the support as its own (mocap) body, so the floor and the
+                # support may form a broad-phase pair. Neither side has a DOF, so such a pair cannot change
+                # the motion.
+                continue
             if collision_allowed(actual, i, j) != collision_allowed(expected, g, order[j]):
                 raise ValueError(f"Collision filtering changed for {expected.geom(g).name}/"
                                  f"{expected.geom(order[j]).name}")
@@ -202,6 +213,10 @@ def validate_solver(solver, task):
             solref_coefficients(expected.jnt_solref[j]),
             name + ".limit_solref",
         )
+        if (expected.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE
+                and np.any(actual.actuator_trnid[:actual.nu, 0] == aj)):
+            # The free wrists have no actuator: the method applies its copy of the pose servo (action.py).
+            raise ValueError(f"Newton added an actuator on the free joint {name}")
         if expected.jnt_type[j] != mujoco.mjtJoint.mjJNT_FREE:
             ad, ed = actual.jnt_dofadr[aj], expected.jnt_dofadr[j]
             for field in ("damping", "armature", "frictionloss", "solimp", "solref"):

@@ -40,7 +40,7 @@ train = [
 
 [tool.uv.sources]
 newton = { git = "https://github.com/newton-physics/newton.git", rev = "3b2b20184da84ae332d12f04804762cdbe4a8384" }
-h2r-io = { git = "ssh://git@github.com/dex-synth/h2r_bench.git", subdirectory = "packages/h2r-io", tag = "h2r-io-v1" }
+h2r-io = { git = "https://github.com/DexRetargetBench/h2r-bench.git", subdirectory = "packages/h2r-io", tag = "h2r-io-v0.1.0" }
 
 [build-system]
 requires = ["hatchling"]

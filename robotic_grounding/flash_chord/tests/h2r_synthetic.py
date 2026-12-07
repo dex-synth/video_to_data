@@ -94,25 +94,28 @@ def write_demo(path, objects, extra, sides, dataset, frames=4):
     demo_io.seal_demo(path, input_key="recipe")
 
 
-def write_robot(path, sides, name, wrist_limit):
+def write_robot(path, name, units="pose_wxyz"):
+    """A robot packaged whole: both hands, each a free wrist commanded by its pose (h2r-robot-v2)."""
+    sides = ("left", "right")
     (path / "assets").mkdir(parents=True)
     for file in ("robot.xml", "assets/robot.urdf", *(f"assets/{side}.urdf" for side in sides)):
         (path / file).write_text("<robot/>")
-    hands = {side: {"wrist_body": f"{side}_hand_C_MC",
-                    "wrist_translation_joints": [f"{side}_{axis}_joint" for axis in "xyz"],
-                    "wrist_rotation_joints": [f"{side}_{axis}_joint" for axis in ("roll", "pitch", "yaw")],
-                    "finger_joints": []} for side in sides}
-    joints = [joint for hand in hands.values()
-              for joint in hand["wrist_translation_joints"] + hand["wrist_rotation_joints"]]
-    (path / "semantics.json").write_text(json.dumps({"hands": hands, "joint_names": joints, "body_names": []}))
-    (path / "compiled.json").write_text(json.dumps({"joints": {
-        joint: {"limited": True, "range": [-wrist_limit, wrist_limit]} for joint in joints}}))
+    hands = {side: {"wrist_body": f"{side}_hand_C_MC", "wrist_frame_in_body": [0, 0, 0, 1, 0, 0, 0],
+                    "arm": {"joints": [f"{side}_wrist_joint"], "control": "pose"},
+                    "fingers": {"joints": [], "control": "position"}} for side in sides}
+    joints = [f"{side}_wrist_joint" for side in sides]
+    servos = {joint: {"body": joint.replace("_joint", "_carriage"), "kp_translation": 300.0,
+                      "kd_translation": 62.0, "kp_rotation": 20.0, "kd_rotation": 4.0} for joint in joints}
+    (path / "semantics.json").write_text(json.dumps({
+        "arm": "vw_free", "hand": "sharpa_wave", "joint_names": joints, "joint_units": [units] * len(joints),
+        "joint_groups": {}, "hands": hands, "body_names": [], "pose_servos": servos}))
+    (path / "compiled.json").write_text(json.dumps({"joints": {joint: {"unit": units} for joint in joints}}))
     robot_io.seal_robot(path, name, sides, mjcf="robot.xml", urdf="assets/robot.urdf",
                         hand_urdfs={side: f"assets/{side}.urdf" for side in sides})
 
 
-def write_task(path, structure="hinged_box", *, robot="sharpa_wave", dataset="arctic", fixed_root=False,
-               wrist_limit=6.2):
+def write_task(path, structure="hinged_box", *, robot="vw_free_sharpa_wave", dataset="arctic", fixed_root=False,
+               wrist_units="pose_wxyz"):
     """A standalone sealed task of one structure; returns its directory."""
     objects, extra, sides = STRUCTURES[structure]
     write_demo(path / "demo", objects, extra, sides, dataset)
@@ -122,7 +125,7 @@ def write_task(path, structure="hinged_box", *, robot="sharpa_wave", dataset="ar
         root.update(joint=None, motion="fixed")
         (path / "demo/scene.json").write_text(json.dumps(scene))
         demo_io.seal_demo(path / "demo", input_key="recipe")
-    write_robot(path / "robot", sides, robot, wrist_limit)
+    write_robot(path / "robot", robot, wrist_units)
     head, world, contact = scene_text(objects, extra, prefix="demo/")
     (path / "scene.xml").write_text(f"<mujoco>{head}<worldbody>{world}</worldbody>{contact}</mujoco>")
     joints = {name: {"armature": 0.0, "friction": 0.0005} for _, described in objects.values() for name in described}

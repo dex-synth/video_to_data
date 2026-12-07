@@ -12,11 +12,13 @@ from scipy.spatial.transform import Rotation
 from flash_chord.configuration import compose_config, instantiate_typed
 from flash_chord.envs.rl import RLEnv, RLEnvConfig
 from flash_chord.h2r.configuration import require_h2r_input
+from flash_chord.h2r.inputs import IDLE_WRIST_POSE
 from flash_chord.h2r.reference import load_h2r
 from flash_chord.h2r.robot import H2rSharpaHands
 from flash_chord.h2r.scene import build_h2r_scene
 from flash_chord.h2r.validation import named_id, task_model, validate_solver
 from flash_chord.scene.collision import CollisionPolicy
+from h2r_servo import task_model_xfrc
 
 pytestmark = pytest.mark.gpu
 
@@ -39,6 +41,19 @@ def physics():
         env = RLEnv(scene, reference, instantiate_typed(cfg.env, RLEnvConfig))
     # The comparison model is the sealed task's assembled scene, never one derived from the method model.
     return env, task_model(reference.task), reference.task
+
+
+def without_early_termination(config, **reset):
+    """The fixture's environment configuration for clock and bookkeeping checks: the reference's own frame 0
+    may start in penetration (an IK finger in the table or in another finger), which these checks do not
+    concern, so neither joint limits nor tracking thresholds end the episode."""
+    from dataclasses import replace
+
+    termination = config.termination
+    thresholds = {name: replace(getattr(termination, name), enabled=False)
+                  for name in ("wrist_position", "wrist_orientation", "object_position", "object_orientation")}
+    return replace(config, reset=replace(config.reset, **reset), termination=replace(termination, **thresholds),
+                   state_validity=replace(config.state_validity, joint_position_limit_mode="ignore"))
 
 
 def test_fixed_support_and_active_solver_guards(physics):
@@ -81,7 +96,7 @@ def test_same_initial_state_and_targets_in_common_physics(physics, lift_m):
     import mujoco_warp as mjwarp
     import newton
 
-    env, common, _ = physics
+    env, common, task = physics
     # Compare asset import at the training timestep. The sealed evaluation
     # model keeps its own timestep and is not changed by this local copy.
     common = deepcopy(common)
@@ -95,12 +110,22 @@ def test_same_initial_state_and_targets_in_common_physics(physics, lift_m):
         newton.eval_fk(env.model, env.state_0.joint_q, env.state_0.joint_qd, env.state_0)
     data = mujoco.MjData(common)
     layout = env.scene.layout.scalar_joints
-    q_ids = [int(common.joint(n).qposadr[0]) for n in layout.names]
-    dof_ids = [int(common.joint(n).dofadr[0]) for n in layout.names]
     actuator_ids = [int(np.flatnonzero(common.actuator_trnid[:, 0] == common.joint(n).id)[0])
                     for n in layout.names]
-    data.qpos[q_ids] = env.state_0.joint_q.numpy()[list(layout.q_ids)]
-    task = env.reference.task
+    # Robot coordinates: every scalar joint, then each free wrist's xyz and quaternion (Newton: xyzw).
+    servos = env.model.h2r_wrist_servos
+    q_ids = [int(common.joint(n).qposadr[0]) for n in layout.names]
+    dof_ids = [int(common.joint(n).dofadr[0]) for n in layout.names]
+    method_q_ids, method_dof_ids = list(layout.q_ids), list(layout.dof_ids)
+    for servo in servos:
+        q, d = int(common.joint(servo.joint).qposadr[0]), int(common.joint(servo.joint).dofadr[0])
+        q_ids += list(range(q, q + 7))
+        dof_ids += list(range(d, d + 6))
+        method_q_ids += [servo.q_ids[i] for i in (0, 1, 2, 6, 3, 4, 5)]
+        method_dof_ids += list(servo.dof_ids)
+    data.qpos[q_ids] = env.state_0.joint_q.numpy()[method_q_ids]
+    common_servos = {servo.joint: task.robot.semantics["pose_servos"][servo.joint] for servo in servos}
+    starts = dict(zip(env.action.sides, env.action.buffers.layout.hand_processed_starts, strict=True))
     parts = env.reference.object_body_names()
     hinges = [joint.mjcf_name for obj in task.demo.objects.values() for joint in obj.joints]
     roots = [int(common.joint(obj.root_joint).qposadr[0]) for obj in task.demo.objects.values()]
@@ -133,8 +158,21 @@ def test_same_initial_state_and_targets_in_common_physics(physics, lift_m):
         rotation = max(float((Rotation.from_quat(a[3:]).inv()
                               * Rotation.from_quat(reference.body(n).xquat[[1, 2, 3, 0]])).magnitude())
                        for a, n in zip(poses, bodies))
-        return np.array([np.abs(q - reference.qpos[q_ids]).max(), np.abs(qd - reference.qvel[dof_ids]).max(),
-                         position, rotation])
+        common_q, common_qd = reference.qpos[q_ids], reference.qvel[dof_ids]
+        return np.array([np.abs(q - common_q).max(), np.abs(qd - common_qd).max(), position, rotation])
+
+    def method_velocity(state):
+        """Newton's free-joint velocity (COM linear, world angular) as MuJoCo's (origin linear, body angular)."""
+        qd = state.joint_qd.numpy()[method_dof_ids].astype(np.float64)
+        q = state.joint_q.numpy()
+        com = env.model.body_com.numpy()
+        for index, servo in enumerate(servos):
+            rotation = Rotation.from_quat(q[list(servo.q_ids[3:])])
+            column = len(layout.dof_ids) + 6 * index
+            linear, angular = qd[column:column + 3], qd[column + 3:column + 6]
+            qd[column:column + 3] = linear - np.cross(angular, rotation.apply(com[servo.body_id]))
+            qd[column + 3:column + 6] = rotation.inv().apply(angular)
+        return qd
 
     def poses(cpu, gpu):
         cpu.qpos[:], cpu.qvel[:] = gpu.qpos.numpy()[0], gpu.qvel.numpy()[0]
@@ -153,19 +191,27 @@ def test_same_initial_state_and_targets_in_common_physics(physics, lift_m):
                 assert len(assist) > 0
                 for field in ("actuator_gainprm", "actuator_biasprm"):
                     np.testing.assert_array_equal(getattr(env.solver.mjw_model, field).numpy()[:, assist], 0)
-        data.ctrl[actuator_ids] = env.action.joint_target.numpy()[list(layout.dof_ids)]
+        task_fingers = {d for side in env.action.sides for d in env.scene.layout.hand(side).finger_dof_ids}
+        targets_q = env.scene.robot_reference.joint_q[0]  # an idle hand holds its reference
+        data.ctrl[actuator_ids] = [env.action.joint_target.numpy()[d] if d in task_fingers else targets_q[q]
+                                   for q, d in zip(layout.q_ids, layout.dof_ids, strict=True)]
+        processed = env.action.processed_target.numpy()
+        wrist_targets = {servo.joint: (IDLE_WRIST_POSE if servo.idle else
+                                       processed[starts[servo.side]:starts[servo.side] + 7]) for servo in servos}
         for world in worlds:
             world.ctrl.assign(data.ctrl[None, :].astype(np.float32))
         for _ in range(env.config.sim.substeps):
             for world in worlds:
+                xfrc = task_model_xfrc(common, world.qpos.numpy()[0].astype(np.float64),
+                                       world.qvel.numpy()[0].astype(np.float64), common_servos, wrist_targets)
+                world.xfrc_applied.assign(xfrc[None].astype(np.float32))
                 mjwarp.step(gpu_model, world)
             contacts_seen += int(worlds[0].nacon.numpy()[0])
         poses(data, worlds[0])
         other = poses(shifted, worlds[1])
         method = env.state_0.body_q.numpy()[list(env.command.layout.body_ids)]
-        method_errors = np.maximum(method_errors, errors(
-            env.state_0.joint_q.numpy()[list(layout.q_ids)], env.state_0.joint_qd.numpy()[list(layout.dof_ids)],
-            method, data))
+        method_q = env.state_0.joint_q.numpy()[method_q_ids]
+        method_errors = np.maximum(method_errors, errors(method_q, method_velocity(env.state_0), method, data))
         rounding_errors = np.maximum(rounding_errors, errors(
             shifted.qpos[q_ids], shifted.qvel[dof_ids], other, data))
     assert contacts_seen > 0 or lift_m
@@ -194,7 +240,7 @@ def test_masked_reset_discards_solver_and_contact_history(physics):
     """A captured reset must recover poisoned worlds without resetting peers."""
     from dataclasses import replace
 
-    original, _, task = physics
+    original, _, _ = physics
     binding = original.reference.binding_path
     with wp.ScopedDevice("cuda:0"):
         scene = build_h2r_scene(original.reference, H2rSharpaHands(binding), 2,
@@ -247,12 +293,9 @@ def test_masked_reset_discards_solver_and_contact_history(physics):
 
 
 def test_immediate_training_reset_matches_deployment_state_and_clock(physics):
-    from dataclasses import replace
-
-    original, _, task = physics
+    original, _, _ = physics
     binding = original.reference.binding_path
-    config = replace(original.config, reset=replace(
-        original.config.reset, immediate_first_frame_probability=1.0))
+    config = without_early_termination(original.config, immediate_first_frame_probability=1.0)
     with wp.ScopedDevice("cuda:0"):
         scene = build_h2r_scene(original.reference, H2rSharpaHands(binding), 2,
                                CollisionPolicy(ground=False))
@@ -276,7 +319,7 @@ def test_immediate_training_reset_matches_deployment_state_and_clock(physics):
 def test_sampled_frame_zero_skips_preamble_in_physical_training_step(physics):
     from dataclasses import replace
 
-    original, _, task = physics
+    original, _, _ = physics
     binding = original.reference.binding_path
     config = replace(original.config, reset=replace(
         original.config.reset, always_reset_to_first_frame=True,
@@ -301,7 +344,11 @@ def test_rollout_errors_use_recorded_state_timestamp(physics):
     from types import SimpleNamespace
     from flash_chord.evaluation.rollout import record_object_pose_rollout
 
-    env, _, _ = physics
+    original, _, _ = physics
+    with wp.ScopedDevice("cuda:0"):
+        scene = build_h2r_scene(original.reference, H2rSharpaHands(original.reference.binding_path), 1,
+                                CollisionPolicy(ground=False))
+        env = RLEnv(scene, original.reference, without_early_termination(original.config))
     env.reset(frame_id=0)
     zero = wp.zeros(env.action.action_dim, dtype=wp.float32, device=env.device)
 
