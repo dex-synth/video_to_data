@@ -113,7 +113,9 @@ def finite_array(value, shape, name):
 class Controller:
     """Reuse native observations, contact aggregation, actor and pose actions."""
 
-    def __init__(self, checkpoint, prepared, hello, *, device="cuda:0", initial_hand="selected"):
+    def __init__(self, checkpoint, prepared, hello, *, device="cuda:0", initial_hand="selected", method=METHOD,
+                 controller_name=None):
+        self.method = method
         self.device = wp.get_device(device)
         if not self.device.is_cuda:
             raise ValueError("H2R deployment preserves native CUDA observation/action arithmetic")
@@ -214,13 +216,15 @@ class Controller:
             if roles[shape] != roles[previous]:
                 raise ValueError(f"Body-level contacts cannot represent different shape roles: {name}")
         self.initial, self.controller_info = deployment_start(self.checkpoint, binding_path.parent, initial_hand)
+        if controller_name is not None:
+            self.controller_info["name"] = controller_name
         self.last_tick = {identity: -self.control_ticks for identity in self.ids}
         self.finished = set()
 
     def start(self):
         """Every episode starts at the reference's first frame (or the selected hand); an idle hand parked."""
         return client.start_request(
-            self.hello, method=METHOD, controller=self.controller_info,
+            self.hello, method=self.method, controller=self.controller_info,
             control_dt_s=self.control_dt,
             initial_robot={identity: self.initial for identity in self.ids},
             bodies=list(self.observed_bodies.values()), contacts=True)

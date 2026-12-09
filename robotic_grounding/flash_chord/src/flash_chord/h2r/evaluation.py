@@ -9,7 +9,7 @@ import time
 
 from h2r_io.client import receive, send
 
-from .controller import Controller
+from .controller import METHOD, Controller
 from .inputs import write_json
 
 
@@ -30,13 +30,16 @@ def main():
     parser.add_argument("--timeout-s", type=float, default=120)
     parser.add_argument("--initial-hand", choices=("selected", "auto", "reference"), default="selected",
                         help="Use the selected hand (default), the original IK, or legacy auto detection")
+    parser.add_argument("--method", default=METHOD, help="Method identity reported to the bench")
+    parser.add_argument("--controller-name", help="Controller name reported to the bench (default: this module)")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
         stream.settimeout(args.timeout_s)
         stream.connect(args.socket)
         hello = expect(stream, "hello")
-        controller = Controller(args.checkpoint, args.prepared, hello, device=args.device, initial_hand=args.initial_hand)
+        controller = Controller(args.checkpoint, args.prepared, hello, device=args.device, initial_hand=args.initial_hand,
+                                method=args.method, controller_name=args.controller_name)
         start = controller.start()
         write_json(args.output / "controller.json", {
             "initial_robot": start["initial_robot"],

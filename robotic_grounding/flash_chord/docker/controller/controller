@@ -1,0 +1,21 @@
+#!/bin/sh
+# controller --socket PATH --case CASE_ID --method NAME
+# Runs the FlashCHORD controller of one suite case against the bench's evaluation socket. The method name is
+# reported to the bench as the method identity and as the controller name.
+set -eu
+socket="" case_id="" method=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --socket) socket=$2 ;;
+    --case) case_id=$2 ;;
+    --method) method=$2 ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift 2
+done
+[ -n "$socket" ] && [ -n "$case_id" ] && [ -n "$method" ] || { echo "--socket, --case and --method are required" >&2; exit 2; }
+artifacts=/artifacts/$(printf %s "$case_id" | tr '/+' '-_')
+[ -d "$artifacts" ] || { echo "No artifacts for $case_id at $artifacts" >&2; exit 1; }
+exec python -m flash_chord.h2r.evaluation --socket "$socket" --checkpoint "$artifacts/policy.safetensors" \
+  --prepared "$artifacts/prepared" --output /tmp/controller --method "$method" --controller-name "$method" \
+  --timeout-s 900
