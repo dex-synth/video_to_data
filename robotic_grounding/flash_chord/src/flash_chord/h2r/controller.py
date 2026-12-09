@@ -139,8 +139,19 @@ class Controller:
         metadata = read_checkpoint_metadata(checkpoint)
         self.saved_config = checkpoint_config(metadata)
         cfg = OmegaConf.create(self.saved_config)
-        if load_prepared(cfg.embodiment.binding_path)[0] != self.binding:
-            raise ValueError("Checkpoint preparation differs from deployment input")
+        self.initial, self.controller_info = deployment_start(self.checkpoint, binding_path.parent, initial_hand)
+        if controller_name is not None:
+            self.controller_info["name"] = controller_name
+        # The checkpoint names the preparation it was trained on by its path at training time. Where that path
+        # is not available (a deployment image), the verified initial-hand record ties this checkpoint's hash to
+        # the deployed binding's hash instead.
+        trained_binding = Path(cfg.embodiment.binding_path)
+        if trained_binding.is_file():
+            if load_prepared(trained_binding)[0] != self.binding:
+                raise ValueError("Checkpoint preparation differs from deployment input")
+        elif "initial_hand_sha256" not in self.controller_info:
+            raise FileNotFoundError(f"The training preparation {trained_binding} is not available and no verified "
+                                    "initial-hand record ties this checkpoint to the deployed preparation")
         env = cfg.env
         if (env.arm_position_integral.gain_s_inv2 != 0 or env.enforce_joint_velocity_limits
                 or env.action.delay.min_steps != 0 or env.action.delay.max_steps != 0
@@ -215,9 +226,6 @@ class Controller:
             previous = self.shape_by_body.setdefault(name, shape)
             if roles[shape] != roles[previous]:
                 raise ValueError(f"Body-level contacts cannot represent different shape roles: {name}")
-        self.initial, self.controller_info = deployment_start(self.checkpoint, binding_path.parent, initial_hand)
-        if controller_name is not None:
-            self.controller_info["name"] = controller_name
         self.last_tick = {identity: -self.control_ticks for identity in self.ids}
         self.finished = set()
 
