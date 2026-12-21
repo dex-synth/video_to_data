@@ -110,6 +110,19 @@ def finite_array(value, shape, name):
     return value
 
 
+def body_state(bodies, names, com_b):
+    """Convert named wxyz poses and origin velocities to Newton xyzw poses and COM velocities."""
+    values = finite_array([bodies[name] for name in names], (len(names), 13), "bodies")
+    unit = np.isclose(np.linalg.norm(values[:, 3:7], axis=1), 1, atol=1e-5)
+    if not unit.all():
+        raise ValueError(f"Non-unit quaternion for {names[np.flatnonzero(~unit)[0]]}")
+    poses = values[:, [0, 1, 2, 4, 5, 6, 3]]
+    velocities = values[:, 7:13]
+    offset_w = quat_rotate_xyzw(poses[:, 3:7], com_b)
+    velocities[:, :3] += np.cross(velocities[:, 3:], offset_w)
+    return poses, velocities
+
+
 class Controller:
     """Reuse native observations, contact aggregation, actor and pose actions."""
 
@@ -216,6 +229,16 @@ class Controller:
         if len(set(self.body_names)) != len(self.body_names) or not required <= set(obs["bodies"]):
             raise ValueError(f"Evaluation is missing model bodies: {required - set(obs['bodies'])}")
         self.body_com = self.model.body_com.numpy()[:self.bodies_per_world]
+        self.observed_ids = np.asarray(list(self.observed_bodies))
+        self.observed_names = list(self.observed_bodies.values())
+        self.observed_com = self.body_com[self.observed_ids]
+        # Only update() writes these state arrays. Keep their host copies across frames so
+        # inactive worlds and the fixed support retain their values without a device readback.
+        self.host_q = self.state.joint_q.numpy().reshape(self.count, -1)
+        self.host_dq = self.state.joint_qd.numpy().reshape(self.count, -1)
+        self.host_body_q = self.state.body_q.numpy().reshape(self.count, -1, 7)
+        self.host_body_dq = self.state.body_qd.numpy().reshape(self.count, -1, 6)
+        self.host_phase = self.timestep.numpy()
         self.shape_by_body = {}
         shape_bodies = self.model.shape_body.numpy()[:self.contact.shapes_per_world]
         roles = list(zip(self.contact.layout.shape_hand_ids, self.contact.layout.shape_link_ids))
@@ -228,6 +251,9 @@ class Controller:
                 raise ValueError(f"Body-level contacts cannot represent different shape roles: {name}")
         self.last_tick = {identity: -self.control_ticks for identity in self.ids}
         self.finished = set()
+        # Compile during setup, before the first observation, without advancing controller state.
+        wp.load_module(module=ContactTracker.__module__, device=self.device)
+        wp.load_module(module=PolicyObservationConfig.__module__, device=self.device)
 
     def start(self):
         """Every episode starts at the reference's first frame (or the selected hand); an idle hand parked."""
@@ -242,12 +268,10 @@ class Controller:
         by_id = {frame["episode_id"]: frame for frame in frames}
         if len(by_id) != len(frames) or set(by_id) != set(self.ids):
             raise ValueError("Frame episode IDs differ")
-        q = self.state.joint_q.numpy().reshape(self.count, -1)
-        dq = self.state.joint_qd.numpy().reshape(self.count, -1)
-        body_q = self.state.body_q.numpy().reshape(self.count, -1, 7)
-        body_dq = self.state.body_qd.numpy().reshape(self.count, -1, 6)
-        phase = self.timestep.numpy()
-        contact_rows = []
+        q, dq = self.host_q, self.host_dq
+        body_q, body_dq = self.host_body_q, self.host_body_dq
+        phase = self.host_phase
+        shape_pairs, contact_rows = [], []
         active = []
         for world, identity in enumerate(self.ids):
             frame = by_id[identity]
@@ -276,19 +300,13 @@ class Controller:
                 angular_w = quat_rotate_xyzw(pose[[4, 5, 6, 3]], twist[3:])
                 offset = quat_rotate_xyzw(pose[[4, 5, 6, 3]], self.body_com[servo.body_id])
                 dq[world, list(servo.dof_ids)] = np.r_[twist[:3] + np.cross(angular_w, offset), angular_w]
-            for body, name in self.observed_bodies.items():
-                value = finite_array(frame["bodies"][name], (13,), name)
-                if not np.isclose(np.linalg.norm(value[3:7]), 1, atol=1e-5):
-                    raise ValueError(f"Non-unit quaternion for {name}")
-                body_q[world, body] = value[[0, 1, 2, 4, 5, 6, 3]]
-                body_dq[world, body] = value[7:13]
-                # Newton FK publishes COM velocity. Preserve the checkpoint's
-                # native observation semantics, including its wrist-frame handling.
-                offset = quat_rotate_xyzw(value[[4, 5, 6, 3]], self.body_com[body])
-                body_dq[world, body, :3] += np.cross(value[10:13], offset)
+            poses, velocities = body_state(frame["bodies"], self.observed_names, self.observed_com)
+            body_q[world, self.observed_ids] = poses
+            body_dq[world, self.observed_ids] = velocities
             contacts = frame["contacts"]
             if not isinstance(contacts, dict) or contacts["solve_tick"] != (tick - 1 if tick else None):
                 raise ValueError("Missing or mistimed real contact observation")
+            shape_offset = world * self.contact.shapes_per_world
             for contact in contacts["records"]:
                 a, b = contact["body1"], contact["body2"]
                 if a not in self.shape_by_body or b not in self.shape_by_body:
@@ -296,11 +314,8 @@ class Controller:
                     # geometry) cannot be a hand link or an object body, so
                     # feature aggregation would discard the pair anyway.
                     continue
-                shape_offset = world * self.contact.shapes_per_world
-                contact_rows.append((self.shape_by_body[a] + shape_offset, self.shape_by_body[b] + shape_offset,
-                                     finite_array(contact["point1_local"], (3,), "point1"),
-                                     finite_array(contact["point2_local"], (3,), "point2"),
-                                     -finite_array(contact["force_on_body2_world"], (3,), "force")))
+                shape_pairs.append((self.shape_by_body[a] + shape_offset, self.shape_by_body[b] + shape_offset))
+                contact_rows.append((contact["point1_local"], contact["point2_local"], contact["force_on_body2_world"]))
             active.append((world, identity, tick))
         self.state.joint_q.assign(q.ravel())
         self.state.joint_qd.assign(dq.ravel())
@@ -309,11 +324,15 @@ class Controller:
         self.timestep.assign(phase)
         self.episode_step.assign(phase)
         n = len(contact_rows)
-        shapes = np.zeros((max(1, n), 2), dtype=np.int32)
-        points = np.zeros((max(1, n), 2, 3), dtype=np.float32)
+        shapes = np.asarray(shape_pairs or [(0, 0)], dtype=np.int32)
         forces = np.zeros((max(1, n), 6), dtype=np.float32)
-        for i, (a, b, p1, p2, force) in enumerate(contact_rows):
-            shapes[i], points[i], forces[i, :3] = (a, b), (p1, p2), force
+        if n:
+            rows = finite_array(contact_rows, (n, 3, 3), "contacts")
+            points = rows[:, :2]
+            forces[:, :3] = -rows[:, 2]
+        else:
+            points = np.zeros((1, 2, 3), dtype=np.float32)
+
         def array(values, dtype):
             return wp.array(values, dtype=dtype, device=self.device)
         contacts = SimpleNamespace(

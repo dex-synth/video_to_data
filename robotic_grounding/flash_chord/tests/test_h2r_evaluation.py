@@ -14,12 +14,36 @@ from scipy.spatial.transform import Rotation
 
 from flash_chord.configuration import instantiate_typed
 from flash_chord.envs.rl import RLEnv, RLEnvConfig
-from flash_chord.h2r.controller import Controller
+from flash_chord.h2r.controller import Controller, body_state
 from flash_chord.h2r.robot import H2rSharpaHands
 from flash_chord.h2r.scene import build_h2r_scene
 from flash_chord.scene.collision import CollisionPolicy
 from flash_chord.training.flash_sac.config import TrainingConfig
 from flash_chord.training.flash_sac.evaluation import load_policy_for_inference
+
+
+def test_body_state_keeps_model_order_and_com_velocity():
+    rng = np.random.default_rng(0)
+    rows = rng.normal(size=(70, 13)).astype(np.float32)
+    rows[:, 3:7] /= np.linalg.norm(rows[:, 3:7], axis=1, keepdims=True)
+    com = rng.normal(size=(len(rows), 3)).astype(np.float32)
+    names = [str(i) for i in range(len(rows))]
+    bodies = dict(reversed(list(zip(names, rows.tolist()))))
+    poses, velocities = body_state(bodies, names, com)
+    for i, row in enumerate(rows):
+        np.testing.assert_array_equal(poses[i], row[[0, 1, 2, 4, 5, 6, 3]])
+        u, w = row[4:7], row[3]
+        offset = com[i] + 2.0 * np.cross(u, np.cross(u, com[i]) + w * com[i])
+        expected = row[7:].copy()
+        expected[:3] += np.cross(row[10:], offset)
+        np.testing.assert_array_equal(velocities[i], expected)
+
+    bodies["5"][3:7] = [0.] * 4
+    with pytest.raises(ValueError, match="Non-unit quaternion for 5"):
+        body_state(bodies, names, com)
+    bodies["5"][3] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        body_state(bodies, names, com)
 
 
 @pytest.fixture(scope="module")
