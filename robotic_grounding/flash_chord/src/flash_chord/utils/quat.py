@@ -36,7 +36,7 @@ def wxyz_to_rotvec(q: np.ndarray) -> np.ndarray:
 def quat_rotate_xyzw(q_xyzw: np.ndarray, v: np.ndarray) -> np.ndarray:
     """Rotate vector ``v`` by quaternion ``q`` (xyzw, Newton/Warp layout)."""
     q = np.asarray(q_xyzw)
-    u, w = q[:3], q[3]
+    u, w = q[..., :3], q[..., 3:4]
     return np.asarray(v) + 2.0 * np.cross(u, np.cross(u, v) + w * v)
 
 
